@@ -18,6 +18,8 @@ To be able to analyze these market dynamics over the long term, this project imp
 - "test_apewisdom.py": Unit tests for the collector's retry, notification and insert logic (network and database are mocked).
 - "api.py": A custom FastAPI backend providing endpoints to fetch the historical data of a ticker for a date range.
 - "start_api.sh": A helper script that starts the FastAPI backend (adjust the project path inside it to your setup).
+- "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
+- "test_backup.py": Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
 - "schema.sql": The database blueprint containing the relational table structure (table `daten_sammlung`).
 - "Grafana_Dashboard.json": The blueprint for the Grafana visualization layer.
 - "requirements.txt": A list of all Python dependencies required to run the project.
@@ -116,6 +118,38 @@ Example: `GET /ticker/AAPL/range?start=2026-01-01&end=2026-03-31`
 FastAPI automatically generates a live documentation and testing interface. You can access it in your browser at:
 http://<your_raspberry_pi_ip>:8000/docs
 
+
+## Backup
+"backup.py" backs up the database once a night. It only needs the system python3 (standard library only) and the MariaDB client tools.
+
+What one run does:
+1. Dumps `apewisdom_database` with `mysqldump --single-transaction` and gzips it to `~/backup/apewisdom_database_YYYY-MM-DD.sql.gz`. It logs in exactly like a plain `mysqldump` from cron: as the user the cronjob runs as, through that user's MariaDB client config or the unix socket. It does not read `DB_USER` / `DB_PASSWORD` from `.env`; those are only used by the collector and the FastAPI backend.
+2. Verifies the new file: gzip integrity, a minimum size, and mysqldump's `-- Dump completed` trailer. If the dump or the check fails, nothing is deleted.
+3. Sends the file silently (no notification) to the Telegram chat through the existing bot (`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` from `.env`). This is the off-site copy: if the SD card dies, the backups are still in the chat.
+4. Rotates `~/backup`: keeps the newest 14 daily backups plus the newest backup of each of the last 12 calendar months, and deletes everything older. Only files named `apewisdom_database_YYYY-MM-DD.sql.gz` or the legacy uncompressed `apewisdom_database_YYYY-MM-DD.sql` are touched, so the old pile of uncompressed dumps is thinned by the same rule. Other files in the folder are never deleted.
+5. On any failure (dump, verification or upload) it sends a normal Telegram message with the reason and exits non-zero.
+
+Preview what it would send and delete, without dumping or deleting anything:
+```bash
+python3 backup.py --dry-run
+```
+Use `--backup-dir` (or `BACKUP_DIR` in `.env`) to back up somewhere other than `~/backup`.
+
+Cronjob (one job at 03:00; it replaces any older backup cronjobs):
+```text
+0 3 * * * /usr/bin/python3 /<your_project_path>/backup.py >> /<your_project_path>/backup.log 2>&1
+```
+
+Restore from a backup (download it from the Telegram chat first if the local copy is gone):
+```bash
+mysql -e 'CREATE DATABASE IF NOT EXISTS apewisdom_database'
+gunzip -c ~/backup/apewisdom_database_YYYY-MM-DD.sql.gz | mysql apewisdom_database
+```
+
+Run only the backup tests (no database, network or virtual environment needed); `python3 -m unittest` from "How to Run" runs them together with the collector tests:
+```bash
+python3 -m unittest test_backup
+```
 
 ## Future Outlook
 While the core functionality of data collection, historicization and API access is fully operational, the following features are planned for future development:
