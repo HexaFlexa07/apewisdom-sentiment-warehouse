@@ -1,7 +1,7 @@
 """Tests for backup.py: rotation selection, verification and failure handling.
 
 No database or network: mysqldump and Telegram are mocked.
-Run with: python3 -m unittest discover -s tests
+Run with: python3 -m unittest test_backup
 """
 
 import gzip
@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import backup  # noqa: E402
 

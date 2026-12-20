@@ -19,6 +19,7 @@ To be able to analyze these market dynamics over the long term, this project imp
 - "api.py": A custom FastAPI backend providing endpoints to fetch the historical data of a ticker for a date range.
 - "start_api.sh": A helper script that starts the FastAPI backend (adjust the project path inside it to your setup).
 - "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
+- "test_backup.py": Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
 - "schema.sql": The database blueprint containing the relational table structure (table `daten_sammlung`).
 - "Grafana_Dashboard.json": The blueprint for the Grafana visualization layer.
 - "requirements.txt": A list of all Python dependencies required to run the project.
@@ -145,9 +146,9 @@ mysql -e 'CREATE DATABASE IF NOT EXISTS apewisdom_database'
 gunzip -c ~/backup/apewisdom_database_YYYY-MM-DD.sql.gz | mysql apewisdom_database
 ```
 
-Run the backup tests (no database or network needed):
+Run only the backup tests (no database, network or virtual environment needed); `python3 -m unittest` from "How to Run" runs them together with the collector tests:
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest test_backup
 ```
 
 ## Future Outlook
