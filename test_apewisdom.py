@@ -1,4 +1,4 @@
-"""Tests for the retry, notification and idempotent-insert logic of ApeWisdom.py.
+"""Tests for the retry, notification and no-overwrite insert logic of ApeWisdom.py.
 
 Network and database are mocked; run with: python -m unittest
 """
@@ -34,8 +34,7 @@ def api_response(results):
 class FakeTable:
     """daten_sammlung with its PRIMARY KEY (Date, Ticker) under a _ci collation."""
 
-    def __init__(self, test):
-        self.test = test
+    def __init__(self):
         self.rows = {}
 
     def connect(self, **kwargs):
@@ -75,15 +74,9 @@ class FakeCursor:
         if sql.startswith("SELECT"):
             self.result = [(1,)] if any(day == values[0] for day, _ in visible) else []
             return
-        # Stored data must never be updated or replaced.
-        self.conn.table.test.assertNotIn("DUPLICATE KEY UPDATE", sql)
-        self.conn.table.test.assertNotIn("REPLACE", sql)
         key = (values[0], values[2].casefold())
         if key in visible:
-            if "INSERT IGNORE" not in sql:
-                raise mysql.connector.errors.IntegrityError(msg="Duplicate entry", errno=1062)
-            self.rowcount = 0
-            return
+            raise mysql.connector.errors.IntegrityError(msg="Duplicate entry", errno=1062)
         self.conn.pending[key] = values
         self.rowcount = 1
 
@@ -96,7 +89,7 @@ class FakeCursor:
 class MainTest(unittest.TestCase):
     def setUp(self):
         self.sleeps = []
-        self.table = FakeTable(self)
+        self.table = FakeTable()
         patches = [
             mock.patch.object(ApeWisdom.mysql.connector, "connect", side_effect=self.table.connect),
             mock.patch.object(ApeWisdom.requests, "post"),
@@ -199,18 +192,38 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.table.rows, {(stored[0], "aapl"): stored})
         self.post.assert_not_called()
 
-    def test_insert_ignore_skips_existing_key(self):
-        conn = self.table.connect()
-        cursor = conn.cursor()
-        row = (date.today(), 1, "AAPL", "Apple", 10, 5, 2, 9)
-        cursor.execute(ApeWisdom.INSERT_SQL, row)
-        conn.commit()
-        newer = (date.today(), 3, "aapl", "Apple", 99, 1, 1, 1)
-        self.connect.side_effect = None
-        self.connect.return_value = self.table.connect()
-        with mock.patch.object(ApeWisdom, "day_is_stored", return_value=False):
-            self.assertEqual(ApeWisdom.write_rows([newer], date.today()), 0)
-        self.assertEqual(list(self.table.rows.values()), [row])
+    def test_data_stored_during_insert_is_left_untouched(self):
+        # Another run commits today's data after this run's check in the write
+        # transaction, but before its insert reaches the same key.
+        stored = (date.today(), 1, "AAPL", "Apple", 10, 5, 2, 9)
+        self.get.return_value = api_response([api_result("TSLA", 1),
+                                              api_result("aapl", 2, mentions=99)])
+        real_execute = FakeCursor.execute
+
+        def other_run_commits_first(cursor, sql, values):
+            if sql.startswith("INSERT") and not self.table.rows:
+                self.table.rows[(stored[0], "aapl")] = stored
+            real_execute(cursor, sql, values)
+
+        with mock.patch.object(FakeCursor, "execute", other_run_commits_first):
+            self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.table.rows, {(stored[0], "aapl"): stored})
+        self.post.assert_not_called()
+        self.assertIn("stored by another run meanwhile", self.output.getvalue())
+
+    def test_duplicate_key_without_stored_day_fails_run(self):
+        self.get.return_value = api_response([api_result("AAPL", 1), api_result("MSFT", 2)])
+        real_execute = FakeCursor.execute
+
+        def collide_on_second_row(cursor, sql, values):
+            if sql.startswith("INSERT") and values[2] == "MSFT":
+                raise mysql.connector.errors.IntegrityError(msg="Duplicate entry", errno=1062)
+            real_execute(cursor, sql, values)
+
+        with mock.patch.object(FakeCursor, "execute", collide_on_second_row):
+            self.assertEqual(self.run_main(), 1)
+        self.assertEqual(self.table.rows, {})
+        self.assertIn("Duplicate entry", self.telegram_texts()[0])
 
     def test_duplicate_ticker_in_one_response_writes_one_row(self):
         self.get.return_value = api_response([api_result("AAPL", 1, mentions=50),

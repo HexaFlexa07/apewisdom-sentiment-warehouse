@@ -43,9 +43,11 @@ TRANSIENT_DB_ERRNOS = {1040, 1205, 1213, 2002, 2003, 2005, 2006, 2013, 2055}
 
 DAY_STORED_SQL = "SELECT 1 FROM daten_sammlung WHERE Date = %s LIMIT 1"
 
-# INSERT IGNORE: a row whose (Date, Ticker) key already exists is skipped and
-# stays untouched, so a run can never fail on, or overwrite, stored data.
-INSERT_SQL = """INSERT IGNORE INTO daten_sammlung
+# Plain INSERT: stored rows are never updated or replaced, and invalid data
+# (too long, out of range) fails the run instead of being silently coerced.
+# A duplicate (Date, Ticker) key means another run stored the day meanwhile.
+DUPLICATE_KEY_ERRNO = 1062
+INSERT_SQL = """INSERT INTO daten_sammlung
     (Date, Rang, Ticker, Name, Mentions, Upvotes, rank_24h_ago, mentions_24h_ago)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"""
 
@@ -153,8 +155,16 @@ def write_rows(rows, day):
             return None
         count = 0
         for row in rows:
-            cursor.execute(INSERT_SQL, row)
-            count += max(cursor.rowcount, 0)
+            try:
+                cursor.execute(INSERT_SQL, row)
+            except mysql.connector.errors.IntegrityError as exc:
+                if exc.errno != DUPLICATE_KEY_ERRNO:
+                    raise
+                db.rollback()
+                if day_is_stored(cursor, day):
+                    return None
+                raise
+            count += cursor.rowcount
         db.commit()
         return count
     except BaseException:
