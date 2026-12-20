@@ -258,6 +258,19 @@ class MainTest(unittest.TestCase):
         self.post.assert_not_called()
 
 
+class ConnectDbTest(unittest.TestCase):
+    @mock.patch.object(ApeWisdom.mysql.connector, "connect")
+    def test_db_user_defaults_to_root_and_can_be_set(self, connect):
+        with mock.patch.dict(os.environ, {"DB_PASSWORD": "pw"}, clear=True):
+            ApeWisdom.connect_db()
+        self.assertEqual(connect.call_args.kwargs["user"], "root")
+        with mock.patch.dict(os.environ, {"DB_PASSWORD": "pw", "DB_USER": "apewisdom"},
+                             clear=True):
+            ApeWisdom.connect_db()
+        self.assertEqual(connect.call_args.kwargs["user"], "apewisdom")
+        self.assertEqual(connect.call_args.kwargs["database"], "apewisdom_database")
+
+
 class RetryTest(unittest.TestCase):
     def test_non_transient_error_is_raised_immediately(self):
         func = mock.Mock(side_effect=KeyError("rank"))

@@ -116,7 +116,7 @@ def to_rows(results, day):
 def connect_db():
     return mysql.connector.connect(
         host="localhost",
-        user="root",
+        user=os.environ.get("DB_USER") or "root",
         password=os.environ.get("DB_PASSWORD"),
         database="apewisdom_database",
         connection_timeout=10,
