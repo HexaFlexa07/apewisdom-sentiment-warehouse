@@ -5,6 +5,8 @@ Run with: python3 -m unittest discover -s tests
 """
 
 import gzip
+import http.client
+import os
 import sys
 import tempfile
 import unittest
@@ -153,7 +155,7 @@ class RunTest(unittest.TestCase):
         return {p.name for p in self.dir.iterdir()}
 
     @staticmethod
-    def fake_dump(config, target):
+    def fake_dump(target):
         with gzip.open(target, "wb") as out:
             out.write(DUMP)
 
@@ -169,7 +171,7 @@ class RunTest(unittest.TestCase):
     def test_failed_verification_deletes_nothing_and_leaves_no_partial(self):
         before = self.files()
 
-        def bad_dump(config, target):
+        def bad_dump(target):
             with gzip.open(target, "wb") as out:
                 out.write(b"-- MariaDB dump\nCREATE TABLE t (x int);\n" * 100)
 
@@ -231,16 +233,45 @@ class EnvFileTest(unittest.TestCase):
         self.assertEqual(backup.load_env_file(Path("/nonexistent/.env")), {})
 
 
-class MysqldumpCommandTest(unittest.TestCase):
-    def test_default_uses_client_config_like_cron(self):
-        self.assertEqual(backup.mysqldump_command(None),
-                         ["mysqldump", "--single-transaction", "--quick", "apewisdom_database"])
+class DumpDatabaseTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
 
-    def test_defaults_file_comes_first(self):
-        cmd = backup.mysqldump_command("/tmp/x.cnf")
-        self.assertEqual(cmd[1], "--defaults-extra-file=/tmp/x.cnf")
-        self.assertNotIn("--password", " ".join(cmd))
+    def tearDown(self):
+        self.tmp.cleanup()
 
+    def fake_mysqldump(self, script):
+        exe = self.bin / "mysqldump"
+        exe.write_text("#!/bin/sh\n" + script)
+        exe.chmod(0o755)
+
+    def dump(self):
+        target = self.dir / "out.sql.gz"
+        with mock.patch.dict("os.environ", {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}):
+            backup.dump_database(target)
+        return gzip.decompress(target.read_bytes())
+
+    def test_runs_plain_mysqldump_like_cron_and_gzips_output(self):
+        self.fake_mysqldump('echo "ARGS:$*"\necho "-- Dump completed"\n')
+        self.assertEqual(self.dump(),
+                         b"ARGS:--single-transaction --quick apewisdom_database\n-- Dump completed\n")
+
+    def test_nonzero_exit_reports_last_stderr_line(self):
+        self.fake_mysqldump('echo "Got error: 1045: Access denied" >&2\nexit 2\n')
+        with self.assertRaisesRegex(backup.BackupError, "exited with 2: Got error: 1045: Access denied"):
+            self.dump()
+
+
+class TelegramPostTest(unittest.TestCase):
+    def test_truncated_response_becomes_backup_error(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b'{"ok"', 100)
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(backup.BackupError, "Telegram sendDocument failed"):
+                backup.telegram_post("t", "sendDocument", b"", "text/plain")
 
 if __name__ == "__main__":
     unittest.main()

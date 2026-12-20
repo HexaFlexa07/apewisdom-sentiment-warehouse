@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import http.client
 import json
 import os
 import re
@@ -80,7 +81,7 @@ def load_env_file(path: Path) -> dict[str, str]:
 def build_config(env_file: Path) -> dict[str, str]:
     """Values from the .env file, overridden by the process environment."""
     config = load_env_file(env_file)
-    for key in ("DB_USER", "DB_PASSWORD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "BACKUP_DIR"):
+    for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "BACKUP_DIR"):
         if os.environ.get(key):
             config[key] = os.environ[key]
     return config
@@ -159,60 +160,35 @@ def rotate(backup_dir: Path, today: date, dry_run: bool, extra_names=()) -> list
 # Dump and verification
 # --------------------------------------------------------------------------
 
-def option_file_value(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+MYSQLDUMP_CMD = ["mysqldump", "--single-transaction", "--quick", DB_NAME]
 
 
-def mysqldump_command(defaults_file: str | None) -> list[str]:
-    cmd = ["mysqldump"]
-    if defaults_file:
-        # Must be the first option; keeps the password off the command line.
-        cmd.append(f"--defaults-extra-file={defaults_file}")
-    cmd += ["--single-transaction", "--quick", DB_NAME]
-    return cmd
-
-
-def dump_database(config: dict[str, str], target: Path) -> None:
+def dump_database(target: Path) -> None:
     """Run mysqldump and gzip its output into ``target``.
 
-    Without DB_USER in the config, mysqldump authenticates exactly like a plain
-    ``mysqldump apewisdom_database`` from cron (the user's client config or the
-    unix socket). With DB_USER set, DB_USER/DB_PASSWORD are passed through a
-    private temporary option file.
+    mysqldump authenticates exactly like a plain ``mysqldump apewisdom_database``
+    from cron (the user's client config or the unix socket).
     """
-    defaults_file = None
-    try:
-        if config.get("DB_USER"):
-            fd, defaults_file = tempfile.mkstemp(prefix="apewisdom-backup-", suffix=".cnf")
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write("[client]\n")
-                handle.write(f"user={option_file_value(config['DB_USER'])}\n")
-                if config.get("DB_PASSWORD"):
-                    handle.write(f"password={option_file_value(config['DB_PASSWORD'])}\n")
-        cmd = mysqldump_command(defaults_file)
-        with tempfile.TemporaryFile() as stderr, gzip.open(target, "wb") as out:
-            try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr)
-            except OSError as exc:
-                raise BackupError(f"mysqldump could not start: {exc}") from exc
-            try:
-                for chunk in iter(lambda: proc.stdout.read(1 << 16), b""):
-                    out.write(chunk)
-            except BaseException:
-                proc.kill()
-                proc.wait()
-                raise
-            finally:
-                proc.stdout.close()
-            code = proc.wait()
-            if code != 0:
-                stderr.seek(0)
-                detail = stderr.read().decode("utf-8", "replace").strip().splitlines()
-                reason = detail[-1] if detail else "no error output"
-                raise BackupError(f"mysqldump exited with {code}: {reason}")
-    finally:
-        if defaults_file:
-            os.unlink(defaults_file)
+    with tempfile.TemporaryFile() as stderr, gzip.open(target, "wb") as out:
+        try:
+            proc = subprocess.Popen(MYSQLDUMP_CMD, stdout=subprocess.PIPE, stderr=stderr)
+        except OSError as exc:
+            raise BackupError(f"mysqldump could not start: {exc}") from exc
+        try:
+            for chunk in iter(lambda: proc.stdout.read(1 << 16), b""):
+                out.write(chunk)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
+        code = proc.wait()
+        if code != 0:
+            stderr.seek(0)
+            detail = stderr.read().decode("utf-8", "replace").strip().splitlines()
+            reason = detail[-1] if detail else "no error output"
+            raise BackupError(f"mysqldump exited with {code}: {reason}")
 
 
 def verify_backup(path: Path, min_bytes: int = DEFAULT_MIN_BYTES) -> None:
@@ -252,7 +228,7 @@ def telegram_post(token: str, method: str, body: bytes, content_type: str) -> No
         except (ValueError, OSError):
             description = ""
         raise BackupError(f"Telegram {method} failed: HTTP {exc.code} {description}".strip()) from exc
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         raise BackupError(f"Telegram {method} failed: {exc}") from exc
     if not payload.get("ok"):
         raise BackupError(f"Telegram {method} failed: {payload.get('description', 'unknown error')}")
@@ -317,7 +293,7 @@ def run(backup_dir: Path, config: dict[str, str], today: date, dry_run: bool,
     # Dot-prefixed temp name never matches the rotation pattern.
     partial = backup_dir / f".{final.name}.partial"
     try:
-        dump_database(config, partial)
+        dump_database(partial)
         verify_backup(partial, min_bytes)
         os.replace(partial, final)
     finally:
@@ -346,7 +322,7 @@ def main(argv=None) -> int:
     parser.add_argument("--backup-dir", type=Path,
                         help="where backups live (default: $BACKUP_DIR or ~/backup)")
     parser.add_argument("--env-file", type=Path, default=PROJECT_DIR / ".env",
-                        help="project .env with TELEGRAM_* and optional DB_USER/DB_PASSWORD")
+                        help="project .env with TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
     parser.add_argument("--min-bytes", type=int, default=DEFAULT_MIN_BYTES,
                         help=f"smallest acceptable compressed backup (default {DEFAULT_MIN_BYTES})")
     args = parser.parse_args(argv)
