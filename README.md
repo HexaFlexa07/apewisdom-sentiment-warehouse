@@ -86,6 +86,38 @@ FastAPI automatically generates a live documentation and testing interface. You 
 http://<your_raspberry_pi_ip>:8000/docs
 
 
+## Backup
+"backup.py" backs up the database once a night. It only needs the system python3 (standard library only) and the MariaDB client tools.
+
+What one run does:
+1. Dumps `apewisdom_database` with `mysqldump --single-transaction` and gzips it to `~/backup/apewisdom_database_YYYY-MM-DD.sql.gz`. It logs in like a plain `mysqldump` from cron (your MariaDB client config or the unix socket). If `DB_USER` (and optionally `DB_PASSWORD`) is set in `.env`, those credentials are used instead.
+2. Verifies the new file: gzip integrity, a minimum size, and mysqldump's `-- Dump completed` trailer. If the dump or the check fails, nothing is deleted.
+3. Sends the file silently (no notification) to the Telegram chat through the existing bot (`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` from `.env`). This is the off-site copy: if the SD card dies, the backups are still in the chat.
+4. Rotates `~/backup`: keeps the newest 14 daily backups plus the newest backup of each of the last 12 calendar months, and deletes everything older. Only files named `apewisdom_database_YYYY-MM-DD.sql.gz` or the legacy uncompressed `apewisdom_database_YYYY-MM-DD.sql` are touched, so the old pile of uncompressed dumps is thinned by the same rule. Other files in the folder are never deleted.
+5. On any failure (dump, verification or upload) it sends a normal Telegram message with the reason and exits non-zero.
+
+Preview what it would send and delete, without dumping or deleting anything:
+```bash
+python3 backup.py --dry-run
+```
+Use `--backup-dir` (or `BACKUP_DIR` in `.env`) to back up somewhere other than `~/backup`.
+
+Cronjob (one job at 03:00; it replaces any older backup cronjobs):
+```text
+0 3 * * * /usr/bin/python3 /<your_project_path>/backup.py >> /<your_project_path>/backup.log 2>&1
+```
+
+Restore from a backup (download it from the Telegram chat first if the local copy is gone):
+```bash
+mysql -e 'CREATE DATABASE IF NOT EXISTS apewisdom_database'
+gunzip -c ~/backup/apewisdom_database_YYYY-MM-DD.sql.gz | mysql apewisdom_database
+```
+
+Run the backup tests (no database or network needed):
+```bash
+python3 -m unittest discover -s tests
+```
+
 ## Future Outlook
 While the core functionality of data collection, historicization and API access is fully operational, the following features are planned for future development:
 - More API Endpoints: Developing additional, more specialized endpoints 
