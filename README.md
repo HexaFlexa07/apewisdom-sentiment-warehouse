@@ -14,7 +14,8 @@ To be able to analyze these market dynamics over the long term, this project imp
 ![Grafana Dashboard Example for Microsoft Corp.](Grafana_Dashboard_MSFT-1.png)
 
 ## Architecture and Components
-- "ApeWisdom.py": The data collector script that fetches the JSON API data and saves it into MariaDB. It includes a Telegram Bot integration for automated daily status notifications.
+- "ApeWisdom.py": The data collector script that fetches the JSON API data and saves it into MariaDB. It includes a Telegram Bot integration for automated daily status notifications. Transient network and database errors are retried with backoff (the API fetch for about 25 minutes), a failed run sends a Telegram message with the reason and exits with a non-zero status, and once a day's data is stored it is never overwritten: a later run on the same day exits without calling the API.
+- "test_apewisdom.py": Unit tests for the collector's retry, notification and insert logic (network and database are mocked).
 - "api.py": A custom FastAPI backend providing endpoints to fetch historical data and specific date ranges.
 - "schema.sql": The database blueprint containing the relational table structure.
 - "Grafana_Dashboard.json": The blueprint for the Grafana visualization layer.
@@ -60,11 +61,22 @@ To automate the daily data collection, add a cronjob by running crontab -e and i
 
 Make sure to replace „<your_project_path>“ with the correct path to your project folder.
 
+Optionally, add a later fallback run (here at 6PM). Since the script exits without fetching when the day's data is already stored, this run only collects data when the 4PM run failed; the 4PM data is never overwritten:
+```text
+0 18 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/ApeWisdom.py >> /<your_project_path>/cron.log 2>&1
+```
+
 ## How to Run
 Manually running the data collector:
 ```bash
 source venv/bin/activate
 python3 ApeWisdom.py
+```
+
+Running the tests (no database or network needed):
+```bash
+source venv/bin/activate
+python3 -m unittest
 ```
 
 ## Starting the FastAPI Backend
