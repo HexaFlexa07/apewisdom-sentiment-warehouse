@@ -16,6 +16,7 @@ To be able to analyze these market dynamics over the long term, this project imp
 ## Architecture and Components
 - "ApeWisdom.py": The data collector script that fetches the JSON API data and saves it into MariaDB. It includes a Telegram Bot integration for automated daily status notifications.
 - "api.py": A custom FastAPI backend providing endpoints to fetch historical data and specific date ranges.
+- "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
 - "schema.sql": The database blueprint containing the relational table structure.
 - "Grafana_Dashboard.json": The blueprint for the Grafana visualization layer.
 - "requirements.txt": A list of all Python dependencies required to run the project.
