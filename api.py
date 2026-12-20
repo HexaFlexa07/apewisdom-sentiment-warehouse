@@ -11,7 +11,7 @@ app = FastAPI()
 def get_db_connection():
     return pymysql.connect(
         host="localhost",
-        user="root",
+        user=os.environ.get("DB_USER") or "root",
         password= os.environ.get("DB_PASSWORD"),
         database="apewisdom_database",
         cursorclass=pymysql.cursors.DictCursor
