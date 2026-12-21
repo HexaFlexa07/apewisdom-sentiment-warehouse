@@ -28,7 +28,6 @@ manual retry or an extra fallback cron entry safe.
 
 import functools
 import html
-import re
 import sys
 import time
 import traceback
@@ -81,7 +80,6 @@ NAME_MAX = 100
 INT_MIN, INT_MAX = -2 ** 31, 2 ** 31 - 1
 INT_FIELDS = ("rank", "mentions", "upvotes", "rank_24h_ago", "mentions_24h_ago")
 NULLABLE_INT_FIELDS = {"mentions_24h_ago"}
-INT_PATTERN = re.compile(r"[+-]?[0-9]+")
 
 # Dropped tickers named in the run log and the Telegram message.
 DROPPED_LISTED_MAX = 20
@@ -186,10 +184,7 @@ def fetch_all_pages(sleep=time.sleep):
 
 
 def to_int(value):
-    """value as an int that fits an INT column, or None. A whole number sent
-    as a string is accepted (the column would take it too); bool is not."""
-    if isinstance(value, str) and INT_PATTERN.fullmatch(value.strip()):
-        value = int(value)
+    """value if it is an int (not bool) that fits an INT column, else None."""
     if isinstance(value, bool) or not isinstance(value, int) or not INT_MIN <= value <= INT_MAX:
         return None
     return value
@@ -222,14 +217,19 @@ def valid_row(r, day):
 
 def to_rows(results, day):
     """(rows, dropped): one row per ticker, and the tickers of the results
-    left out because they do not fit the table (see valid_row).
+    left out because they do not fit the table (see valid_row) or their
+    check failed.
 
     A ticker listed twice keeps its first (best-ranked) valid entry. Tickers
     are compared case-insensitively, as the table's _ci collation does for the
     (Date, Ticker) primary key."""
     rows, dropped, seen = [], [], set()
     for r in results:
-        row = valid_row(r, day)
+        try:
+            row = valid_row(r, day)
+        except Exception as exc:
+            log(f"Validation of an API result failed: {short_reason(exc)}")
+            row = None
         if row is None:
             log(f"Invalid API result skipped: {r!r}")
             dropped.append(r["ticker"])

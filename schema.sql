@@ -25,8 +25,9 @@ CREATE TABLE IF NOT EXISTS `daten_sammlung` (
 -- UTC. Written with a single INSERT at the end of the run (no UPDATE needed).
 --   job:     'apewisdom' (ApeWisdom.py), 'leihe_1605' / 'leihe_2145' (leihe.py)
 --   datum:   the collection day (Berlin), as in daten_sammlung.Date
---   status:  ok, teilweise (stored, but API pages are missing), fehler (nothing
---            stored), uebersprungen (already stored, nothing to do)
+--   status:  ok, teilweise (stored, but API pages are missing or invalid
+--            results were dropped), fehler (nothing stored), uebersprungen
+--            (already stored, nothing to do)
 --   api_count / api_pages / seiten_ok: the API's 'count' and 'pages' and the
 --            pages fetched with results; zeilen: rows inserted by the run
 --   quelle_stand: the source's own timestamp, e.g. the IBKR '#BOF|...' header

@@ -446,13 +446,30 @@ class MainTest(unittest.TestCase):
                          count=7, total_pages=1)
         self.assertEqual(self.run_main(), 0)
         rows = {row[2]: row for row in self.table.rows.values()}
-        self.assertEqual(set(rows), {"AAPL", "NEW", "STR"})
+        self.assertEqual(set(rows), {"AAPL", "NEW"})
         self.assertIsNone(rows["NEW"][7])
-        self.assertEqual(rows["STR"][4], 42)
         (run,) = self.table.runs
         self.assertEqual(run["status"], "teilweise")
-        self.assertIn("4 ungültige Zeilen verworfen", run["bemerkung"])
+        self.assertIn("5 ungültige Zeilen verworfen", run["bemerkung"])
+        self.assertIn("'STR'", run["bemerkung"])
         self.assertIn("BOOL", self.telegram_texts()[0])
+
+    def test_unexpected_validation_error_drops_only_that_row(self):
+        class Exploding(str):
+            def __len__(self):
+                raise RuntimeError("boom")
+
+        self.serve_pages({1: [[api_result("AAPL", 1)]],
+                          2: [[api_result(Exploding("ODD"), 101), api_result("TSLA", 102)]]},
+                         count=3, total_pages=2)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(sorted(row[2] for row in self.table.rows.values()), ["AAPL", "TSLA"])
+        (run,) = self.table.runs
+        self.assertEqual((run["status"], run["zeilen"]), ("teilweise", 2))
+        self.assertIn("1 ungültige Zeilen verworfen: 'ODD'", run["bemerkung"])
+        (text,) = self.telegram_texts()
+        self.assertIn("unvollständig: 2 Datensätze", text)
+        self.assertIn("ODD", text)
 
     def test_no_valid_result_fails_the_run(self):
         self.get.return_value = api_response([api_result("ABCDEFGHIJK", 1)])
