@@ -32,6 +32,9 @@ TRANSIENT_DB_ERRNOS = {1040, 1205, 1213, 2002, 2003, 2005, 2006, 2013, 2055}
 # A duplicate primary key on a plain INSERT: the row was stored already.
 DUPLICATE_KEY_ERRNO = 1062
 
+# Column size of Ticker (varchar(10)) in daten_sammlung and leihe_snapshot.
+TICKER_MAX = 10
+
 # One row per run of a collector job (also failed and skipped runs), times in UTC.
 RUN_INSERT_SQL = """INSERT INTO sammel_lauf
     (job, datum, start_utc, ende_utc, status, api_count, api_pages, seiten_ok,

@@ -86,6 +86,8 @@ class FakeCursor:
         if sql.startswith("SELECT"):
             self.result = [(1,)] if any(day == values[0] for day, _ in visible) else []
             return
+        if len(values[2]) > 10 or (values[3] is not None and len(values[3]) > 100):
+            raise mysql.connector.errors.DataError(msg="Data too long", errno=1406)
         key = (values[0], values[2].casefold())
         if key in visible:
             raise mysql.connector.errors.IntegrityError(msg="Duplicate entry", errno=1062)
@@ -407,6 +409,57 @@ class MainTest(unittest.TestCase):
         (run,) = self.table.runs
         self.assertEqual((run["status"], run["seiten_ok"]), ("teilweise", 3))
         self.assertIn("nur 3 abgerufen", run["bemerkung"])
+
+    def test_long_name_is_truncated_and_stored(self):
+        long_name = {**api_result("LONG", 2), "name": "N" * 150}
+        self.serve_pages({1: [[api_result("AAPL", 1)]], 2: [[long_name]]},
+                         count=2, total_pages=2)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.table.rows[(date.today(), "long")][3], "N" * 100)
+        (run,) = self.table.runs
+        self.assertEqual((run["status"], run["zeilen"]), ("ok", 2))
+        self.assertIn("Update durchgeführt: 2 Datensätze", self.telegram_texts()[0])
+
+    def test_invalid_ticker_is_dropped_and_reported(self):
+        self.serve_pages({1: [[api_result("AAPL", 1), api_result("", 2)]],
+                          2: [[api_result("ABCDEFGHIJK", 101), {**api_result("X", 102), "ticker": 7},
+                               api_result("TSLA", 103)]]},
+                         count=5, total_pages=2)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(sorted(row[2] for row in self.table.rows.values()), ["AAPL", "TSLA"])
+        (run,) = self.table.runs
+        self.assertEqual((run["status"], run["zeilen"]), ("teilweise", 2))
+        self.assertIn("3 ungültige Zeilen verworfen", run["bemerkung"])
+        self.assertIn("'ABCDEFGHIJK'", run["bemerkung"])
+        (text,) = self.telegram_texts()
+        self.assertIn("unvollständig: 2 Datensätze", text)
+        self.assertIn("ABCDEFGHIJK", text)
+
+    def test_invalid_numeric_field_is_dropped(self):
+        self.serve_pages({1: [[api_result("AAPL", 1),
+                               {**api_result("BOOL", 2), "mentions": True},
+                               {**api_result("HUGE", 3), "upvotes": 2 ** 31},
+                               {**api_result("NORANK", 4), "rank_24h_ago": None},
+                               {**api_result("TEXT", 5), "rank": "n/a"},
+                               {**api_result("NEW", 6), "mentions_24h_ago": None},
+                               {**api_result("STR", 7), "mentions": "42"}]]},
+                         count=7, total_pages=1)
+        self.assertEqual(self.run_main(), 0)
+        rows = {row[2]: row for row in self.table.rows.values()}
+        self.assertEqual(set(rows), {"AAPL", "NEW", "STR"})
+        self.assertIsNone(rows["NEW"][7])
+        self.assertEqual(rows["STR"][4], 42)
+        (run,) = self.table.runs
+        self.assertEqual(run["status"], "teilweise")
+        self.assertIn("4 ungültige Zeilen verworfen", run["bemerkung"])
+        self.assertIn("BOOL", self.telegram_texts()[0])
+
+    def test_no_valid_result_fails_the_run(self):
+        self.get.return_value = api_response([api_result("ABCDEFGHIJK", 1)])
+        self.assertEqual(self.run_main(), 1)
+        self.assertEqual(self.table.rows, {})
+        self.assertEqual([r["status"] for r in self.table.runs], ["fehler"])
+        self.assertIn("no valid results", self.telegram_texts()[0])
 
     def test_missing_run_log_table_does_not_cost_the_day(self):
         self.get.return_value = api_response([api_result("AAPL", 1)])

@@ -16,10 +16,10 @@ the benchmarks are stored (run status 'uebersprungen').
 
 A ticker that is not in the file is stored explicitly with in_datei = 0: at
 IBKR it is not borrowable or not listed. Rows are written with a plain
-INSERT and never updated: a ticker already stored for the day and slot is
-skipped, and when every ticker is stored already the run exits with status 0
-without downloading. A later run of the same slot (for example after the
-18:00 fallback collection) therefore only adds the tickers that are missing.
+INSERT and never updated or added to: once any row is stored for the day and
+slot, the slot is done, and a later run of it exits with status 0 without
+downloading (run status 'uebersprungen'). Tickers collected by an 18:00
+fallback run are covered by the 21:45 slot.
 
 Every run is logged to sammel_lauf (job leihe_<slot>). Telegram is used only
 for failures; the exit status is non-zero on failure.
@@ -43,6 +43,7 @@ from sammel_common import (
     DB_RETRY_DELAYS,
     DUPLICATE_KEY_ERRNO,
     HTTP_TIMEOUT,
+    TICKER_MAX,
     USER_AGENT,
     close_quietly,
     connect_db,
@@ -80,7 +81,7 @@ COLUMNS = ("SYM", "CUR", "NAME", "CON", "ISIN", "REBATERATE", "FEERATE", "AVAILA
 CAPPED_PREFIX = ">"
 
 TICKERS_SQL = "SELECT Ticker FROM daten_sammlung WHERE Date = %s ORDER BY Rang, Ticker"
-STORED_SQL = "SELECT Ticker FROM leihe_snapshot WHERE Date = %s AND slot = %s"
+SLOT_STORED_SQL = "SELECT 1 FROM leihe_snapshot WHERE Date = %s AND slot = %s LIMIT 1"
 COLLECTOR_DONE_SQL = "SELECT 1 FROM sammel_lauf WHERE job = 'apewisdom' AND datum = %s LIMIT 1"
 INSERT_SQL = """INSERT INTO leihe_snapshot
     (Date, Ticker, slot, datei_stand_et, in_datei, verfuegbar, verfuegbar_mehr,
@@ -231,9 +232,15 @@ def snapshot_rows(tickers, ibkr, day, slot, fetched_utc):
 # --------------------------------------------------------------------------
 
 def wanted_tickers(collected):
-    """Today's collected tickers plus the benchmarks, each once (case-insensitive)."""
+    """Today's collected tickers plus the benchmarks, each once (case-insensitive).
+
+    A ticker longer than the Ticker column is skipped, so it cannot fail the
+    snapshot's insert."""
     result, seen = [], set()
     for ticker in list(collected) + list(BENCHMARKS):
+        if len(ticker) > TICKER_MAX:
+            log(f"Ticker {ticker!r} longer than {TICKER_MAX} characters skipped")
+            continue
         key = ticker.upper()
         if key not in seen:
             seen.add(key)
@@ -242,15 +249,15 @@ def wanted_tickers(collected):
 
 
 def load_tickers(day, slot):
-    """(tickers collected on day, tickers already stored for day and slot,
+    """(tickers collected on day, whether the slot is stored for day already,
     whether a collector run for day has finished)."""
     db = connect_db()
     try:
         cursor = db.cursor()
         cursor.execute(TICKERS_SQL, (day,))
         collected = [row[0] for row in cursor.fetchall()]
-        cursor.execute(STORED_SQL, (day, slot))
-        stored = {row[0].upper() for row in cursor.fetchall()}
+        cursor.execute(SLOT_STORED_SQL, (day, slot))
+        stored = bool(cursor.fetchall())
         cursor.execute(COLLECTOR_DONE_SQL, (day,))
         collector_done = bool(cursor.fetchall())
         return collected, stored, collector_done
@@ -259,12 +266,13 @@ def load_tickers(day, slot):
 
 
 def wait_for_tickers(day, slot, sleep):
-    """load_tickers(), waiting while the day's collector run may still be busy."""
+    """(collected tickers, slot stored), waiting while the day's collector run
+    may still be busy and the slot is not stored yet."""
     for delay in (*COLLECTOR_WAIT_DELAYS, None):
         collected, stored, collector_done = retry(
             lambda: load_tickers(day, slot), DB_RETRY_DELAYS, is_transient_db_error,
             "Database read", sleep)
-        if collected or collector_done or delay is None:
+        if stored or collected or collector_done or delay is None:
             return collected, stored
         log(f"No tickers for {day} yet and the collector run has not finished; "
             f"checking again in {delay}s")
@@ -307,8 +315,7 @@ def write_snapshot(rows, run):
 def collect(day, slot, run, sleep):
     """Store the slot's snapshot; returns the log line describing the outcome."""
     collected, stored = wait_for_tickers(day, slot, sleep)
-    todo = [t for t in wanted_tickers(collected) if t.upper() not in stored]
-    if not todo:
+    if stored:
         record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
                     "bemerkung": "Slot schon gespeichert"})
         return f"Slot {slot} for {day} is already stored; nothing to do."
@@ -316,7 +323,7 @@ def collect(day, slot, run, sleep):
     ibkr = retry(download_file, DOWNLOAD_RETRY_DELAYS, is_transient_download_error,
                  "IBKR download", sleep)
     fetched_utc = utc_now()
-    rows = snapshot_rows(todo, ibkr, day, slot, fetched_utc)
+    rows = snapshot_rows(wanted_tickers(collected), ibkr, day, slot, fetched_utc)
     in_file = sum(row[4] for row in rows)
     notes = [f"{in_file} von {len(rows)} in Datei"]
     status = "ok"

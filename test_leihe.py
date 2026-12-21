@@ -178,12 +178,15 @@ class FakeCursor:
         db = self.conn.db
         if sql.startswith("SELECT Ticker FROM daten_sammlung"):
             self.result = [(t,) for t in db.collected.get(values[0], [])]
-        elif sql.startswith("SELECT Ticker FROM leihe_snapshot"):
-            self.result = [(t,) for (day, t, slot) in db.snapshot if (day, slot) == values]
+        elif sql.startswith("SELECT 1 FROM leihe_snapshot"):
+            self.result = [(1,)] if any((day, slot) == values
+                                        for (day, t, slot) in db.snapshot) else []
         elif sql.startswith("SELECT 1 FROM sammel_lauf"):
             self.result = [(1,)] if any(r["job"] == "apewisdom" and r["datum"] == values[0]
                                         for r in db.runs) else []
         elif sql.startswith("INSERT INTO leihe_snapshot"):
+            if len(values[1]) > 10:
+                raise mysql.connector.errors.DataError(msg="Data too long", errno=1406)
             key = (values[0], values[1].upper(), values[2])
             if key in db.snapshot or key in self.conn.pending:
                 raise mysql.connector.errors.IntegrityError(msg="Duplicate entry", errno=1062)
@@ -288,15 +291,27 @@ class MainTest(unittest.TestCase):
         self.assertLessEqual(sum(self.sleeps), 30 * 60)
         self.assertEqual(set(self.stored()), {"SPY", "IWM"})
 
-    def test_later_run_adds_tickers_of_a_fallback_collection_without_overwriting(self):
+    def test_slot_with_only_benchmarks_is_not_topped_up_after_a_later_collection(self):
         self.collector_failed()
         self.assertEqual(self.run_main(), 0)
-        spy_before = self.stored()["SPY"]
+        before = dict(self.db.snapshot)
+        self.https.reset_mock()
         self.db.collected = {date.today(): ["GME", "SPY"]}
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(set(self.stored()), {"SPY", "IWM", "GME"})
-        self.assertIs(self.stored()["SPY"], spy_before)
-        self.assertEqual(self.db.runs[-1]["zeilen"], 1)
+        self.https.assert_not_called()
+        self.assertEqual(self.db.snapshot, before)
+        self.assertEqual(self.db.runs[-1]["status"], "uebersprungen")
+        self.assertEqual(self.sleeps, [])
+        # The later slot covers the tickers of the fallback collection.
+        self.assertEqual(self.run_main("2145"), 0)
+        self.assertEqual(set(self.stored("2145")), {"GME", "SPY", "IWM"})
+
+    def test_ticker_longer_than_the_column_is_skipped(self):
+        self.db.collected = {date.today(): ["GME", "ABCDEFGHIJK"]}
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(set(self.stored()), {"GME", "SPY", "IWM"})
+        self.assertEqual(self.db.runs[-1]["status"], "ok")
+        self.post.assert_not_called()
 
     def test_download_failure_is_retried_then_reported(self):
         self.https.side_effect = requests.ConnectionError("down")

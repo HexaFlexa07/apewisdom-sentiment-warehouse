@@ -11,7 +11,11 @@ the top 100: the top 100 of a day are the rows with Rang <= 100. Page 1 is
 mandatory and retried for about 25 minutes; pages 2..n get a short retry of
 their own. When a later page still fails, the pages that were fetched are
 stored, the run is marked 'teilweise' and a Telegram warning names the
-missing pages: an incomplete long tail is better than a lost day.
+missing pages: an incomplete long tail is better than a lost day. For the
+same reason a single malformed result does not cost the day: a name longer
+than its column is truncated, and a result whose ticker or numbers do not fit
+the table is left out, named in the Telegram message and the run marked
+'teilweise'.
 
 Every run (also failed and skipped ones) is logged to the sammel_lauf table
 with its UTC start and end, the API's count and pages, and its status.
@@ -24,6 +28,7 @@ manual retry or an extra fallback cron entry safe.
 
 import functools
 import html
+import re
 import sys
 import time
 import traceback
@@ -37,6 +42,7 @@ from sammel_common import (
     DB_RETRY_DELAYS,
     DUPLICATE_KEY_ERRNO,
     HTTP_TIMEOUT,
+    TICKER_MAX,
     USER_AGENT,
     close_quietly,
     connect_db,
@@ -70,11 +76,22 @@ MAX_PAGES = 50
 RESULT_FIELDS = ("rank", "ticker", "name", "mentions", "upvotes",
                  "rank_24h_ago", "mentions_24h_ago")
 
+# Column limits of daten_sammlung: Name varchar(100), the numbers int(11).
+NAME_MAX = 100
+INT_MIN, INT_MAX = -2 ** 31, 2 ** 31 - 1
+INT_FIELDS = ("rank", "mentions", "upvotes", "rank_24h_ago", "mentions_24h_ago")
+NULLABLE_INT_FIELDS = {"mentions_24h_ago"}
+INT_PATTERN = re.compile(r"[+-]?[0-9]+")
+
+# Dropped tickers named in the run log and the Telegram message.
+DROPPED_LISTED_MAX = 20
+
 DAY_STORED_SQL = "SELECT 1 FROM daten_sammlung WHERE Date = %s LIMIT 1"
 
-# Plain INSERT: stored rows are never updated or replaced, and invalid data
-# (too long, out of range) fails the run instead of being silently coerced.
-# A duplicate (Date, Ticker) key means another run stored the day meanwhile.
+# Plain INSERT: stored rows are never updated or replaced. Rows are checked
+# against the column limits beforehand (to_rows), so one malformed result
+# cannot fail the whole day. A duplicate (Date, Ticker) key means another run
+# stored the day meanwhile.
 INSERT_SQL = """INSERT INTO daten_sammlung
     (Date, Rang, Ticker, Name, Mentions, Upvotes, rank_24h_ago, mentions_24h_ago)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"""
@@ -168,20 +185,62 @@ def fetch_all_pages(sleep=time.sleep):
     return results, meta
 
 
+def to_int(value):
+    """value as an int that fits an INT column, or None. A whole number sent
+    as a string is accepted (the column would take it too); bool is not."""
+    if isinstance(value, str) and INT_PATTERN.fullmatch(value.strip()):
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or not INT_MIN <= value <= INT_MAX:
+        return None
+    return value
+
+
+def valid_row(r, day):
+    """The daten_sammlung row for an API result, or None if it does not fit
+    the table: the ticker is not a string of 1..TICKER_MAX characters, the
+    name is neither a string nor null, or a number is not a valid INT (only
+    mentions_24h_ago may be null). A name longer than NAME_MAX is truncated."""
+    ticker, name = r["ticker"], r["name"]
+    if not isinstance(ticker, str) or not ticker.strip() or len(ticker) > TICKER_MAX:
+        return None
+    if name is not None and not isinstance(name, str):
+        return None
+    numbers = {}
+    for field in INT_FIELDS:
+        if r[field] is None and field in NULLABLE_INT_FIELDS:
+            numbers[field] = None
+            continue
+        numbers[field] = to_int(r[field])
+        if numbers[field] is None:
+            return None
+    if name is not None and len(name) > NAME_MAX:
+        log(f"Name of {ticker!r} truncated to {NAME_MAX} characters")
+        name = name[:NAME_MAX]
+    return (day, numbers["rank"], ticker, name, numbers["mentions"], numbers["upvotes"],
+            numbers["rank_24h_ago"], numbers["mentions_24h_ago"])
+
+
 def to_rows(results, day):
-    """One row per ticker: a ticker listed twice keeps its first (best-ranked)
-    entry. Tickers are compared case-insensitively, as the table's _ci
-    collation does for the (Date, Ticker) primary key."""
-    rows, seen = [], set()
+    """(rows, dropped): one row per ticker, and the tickers of the results
+    left out because they do not fit the table (see valid_row).
+
+    A ticker listed twice keeps its first (best-ranked) valid entry. Tickers
+    are compared case-insensitively, as the table's _ci collation does for the
+    (Date, Ticker) primary key."""
+    rows, dropped, seen = [], [], set()
     for r in results:
-        key = r["ticker"].casefold()
+        row = valid_row(r, day)
+        if row is None:
+            log(f"Invalid API result skipped: {r!r}")
+            dropped.append(r["ticker"])
+            continue
+        key = row[2].casefold()
         if key in seen:
-            log(f"Duplicate ticker {r['ticker']!r} in API response skipped")
+            log(f"Duplicate ticker {row[2]!r} in API response skipped")
             continue
         seen.add(key)
-        rows.append((day, r["rank"], r["ticker"], r["name"], r["mentions"], r["upvotes"],
-                     r["rank_24h_ago"], r["mentions_24h_ago"]))
-    return rows
+        rows.append(row)
+    return rows, dropped
 
 
 def day_is_stored(cursor, day):
@@ -247,11 +306,20 @@ def page_summary(meta):
     return f"{meta['seiten_ok']}/{pages} Seiten, count {count}"
 
 
-def run_notes(meta, stored):
-    """Remarks for the run log: missing pages, crawl notes, count mismatch."""
+def dropped_note(dropped):
+    listed = ", ".join(repr(t) for t in dropped[:DROPPED_LISTED_MAX])
+    more = ", ..." if len(dropped) > DROPPED_LISTED_MAX else ""
+    return f"{len(dropped)} ungültige Zeilen verworfen: {listed}{more}"
+
+
+def run_notes(meta, stored, dropped):
+    """Remarks for the run log: missing pages, dropped results, crawl notes,
+    count mismatch."""
     notes = []
     if meta["fehlende_seiten"]:
         notes.append("Seiten fehlen: " + ", ".join(map(str, meta["fehlende_seiten"])))
+    if dropped:
+        notes.append(dropped_note(dropped))
     notes.extend(meta["bemerkungen"])
     if meta["count"] is not None and stored != meta["count"]:
         notes.append(f"count {meta['count']}, gespeichert {stored}")
@@ -270,12 +338,15 @@ def main(sleep=time.sleep):
                         "bemerkung": "Tag schon gespeichert"})
             return 0
         results, meta = fetch_all_pages(sleep)
-        rows = to_rows(results, today)
+        rows, dropped = to_rows(results, today)
+        if not rows:
+            raise ValueError(f"API response contains no valid results ({dropped_note(dropped)})")
         log(f"{len(rows)} tickers from {page_summary(meta)}")
-        run.update(status="ok" if meta["complete"] else "teilweise",
+        complete = meta["complete"] and not dropped
+        run.update(status="ok" if complete else "teilweise",
                    ende_utc=meta["ende_utc"], api_count=meta["count"],
                    api_pages=meta["pages"], seiten_ok=meta["seiten_ok"],
-                   bemerkung=run_notes(meta, len(rows)))
+                   bemerkung=run_notes(meta, len(rows), dropped))
         written = retry(lambda: write_rows(rows, today, run), DB_RETRY_DELAYS,
                         is_transient_db_error, "Database write", sleep)
     except Exception as exc:
@@ -297,7 +368,7 @@ def main(sleep=time.sleep):
         return 0
     count, run_log_error = written
     log(f"{count} Datensätze wurden eingefügt ({page_summary(meta)}).")
-    if meta["complete"]:
+    if complete:
         message = (f"Update durchgeführt: {count} Datensätze erfolgreich in MYSQL "
                    f"gespeichert! ({page_summary(meta)})")
     else:
