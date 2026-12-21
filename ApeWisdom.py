@@ -6,97 +6,166 @@ failures are retried with backoff, and every outcome, success or failure, is
 reported via Telegram. The exit status is non-zero on failure so cron.log
 shows it.
 
+All pages of the all-stocks list are stored (100 tickers per page), not only
+the top 100: the top 100 of a day are the rows with Rang <= 100. Page 1 is
+mandatory and retried for about 25 minutes; pages 2..n get a short retry of
+their own. When a later page still fails, the pages that were fetched are
+stored, the run is marked 'teilweise' and a Telegram warning names the
+missing pages: an incomplete long tail is better than a lost day.
+
+Every run (also failed and skipped ones) is logged to the sammel_lauf table
+with its UTC start and end, the API's count and pages, and its status.
+
 A day's stored data is never overwritten: when rows for today already exist,
 the run exits quietly (status 0) without calling the API. A later run on the
 same day therefore only fetches when the scheduled run failed, which makes a
 manual retry or an extra fallback cron entry safe.
 """
 
+import functools
 import html
-import os
 import sys
 import time
 import traceback
-from datetime import date, datetime
+from datetime import date
 
 import mysql.connector
 import requests
 from dotenv import load_dotenv
 
-API_URL = "https://apewisdom.io/api/v1.0/filter/all-stocks/page/1"
+from sammel_common import (
+    DB_RETRY_DELAYS,
+    DUPLICATE_KEY_ERRNO,
+    HTTP_TIMEOUT,
+    USER_AGENT,
+    close_quietly,
+    connect_db,
+    insert_run,
+    is_transient_db_error,
+    is_transient_fetch_error,
+    log,
+    record_run,
+    retry,
+    rollback_quietly,
+    send_telegram_msg,
+    short_reason,
+    utc_now,
+)
 
-# (connect, read) timeouts in seconds, so a hung request cannot block forever.
-HTTP_TIMEOUT = (10, 30)
+API_URL = "https://apewisdom.io/api/v1.0/filter/all-stocks/page/{n}"
+JOB = "apewisdom"
 
-# Seconds to wait before each retry. The API fetch rides out roughly 25
-# minutes of DNS/network outage (7 attempts); the database gets about 4
-# minutes, e.g. for MariaDB still starting after a reboot.
+# Seconds to wait before each retry. Page 1 rides out roughly 25 minutes of
+# DNS/network outage (7 attempts); without it there is nothing to store.
+# Pages 2..n get 3 attempts each, so a broken page adds about 40 s of waiting.
 FETCH_RETRY_DELAYS = (30, 60, 120, 240, 480, 600)
-DB_RETRY_DELAYS = (10, 30, 60, 120)
-TELEGRAM_RETRY_DELAYS = (5, 15)
+PAGE_RETRY_DELAYS = (10, 30)
 
-# MySQL/MariaDB client and server error numbers worth retrying: server not
-# reachable (yet), connection lost, too many connections, lock conflicts.
-# The C extension reports connection failures as a plain DatabaseError, so
-# the error number is checked as well as the exception class.
-TRANSIENT_DB_ERRNOS = {1040, 1205, 1213, 2002, 2003, 2005, 2006, 2013, 2055}
+# Pause before each page after the first, to keep the crawl polite.
+PAGE_PAUSE = 2
+
+# Upper bound on pages fetched per run (5,000 tickers; a busy day has ~12).
+MAX_PAGES = 50
+
+RESULT_FIELDS = ("rank", "ticker", "name", "mentions", "upvotes",
+                 "rank_24h_ago", "mentions_24h_ago")
 
 DAY_STORED_SQL = "SELECT 1 FROM daten_sammlung WHERE Date = %s LIMIT 1"
 
 # Plain INSERT: stored rows are never updated or replaced, and invalid data
 # (too long, out of range) fails the run instead of being silently coerced.
 # A duplicate (Date, Ticker) key means another run stored the day meanwhile.
-DUPLICATE_KEY_ERRNO = 1062
 INSERT_SQL = """INSERT INTO daten_sammlung
     (Date, Rang, Ticker, Name, Mentions, Upvotes, rank_24h_ago, mentions_24h_ago)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"""
 
+# Server errors on the sammel_lauf insert that must not cost the day's data:
+# the table is missing (schema.sql not applied yet) or the user lacks INSERT on it.
+RUN_LOG_SKIPPABLE_ERRNOS = {1142, 1146}
 
-def log(message):
-    print(f"{datetime.now().isoformat(timespec='seconds')} {message}", flush=True)
 
+def fetch_page(n):
+    """One page of the all-stocks list as the decoded JSON object.
 
-def retry(func, delays, is_transient, label, sleep=time.sleep, describe=None):
-    """Call func(); on a transient error wait delays[i] and try again.
-
-    Makes len(delays) + 1 attempts in total. A non-transient error, or the
-    last attempt's error, is raised to the caller. describe(exc) gives the
-    text logged for a failed attempt (default: short_reason).
+    A response that is not a JSON object with a list of complete results is
+    treated as garbled (ValueError), so it is retried like a network error.
     """
-    describe = describe or short_reason
-    attempts = len(delays) + 1
-    for attempt in range(1, attempts + 1):
-        try:
-            return func()
-        except Exception as exc:
-            if attempt == attempts or not is_transient(exc):
-                raise
-            delay = delays[attempt - 1]
-            log(f"{label}: attempt {attempt}/{attempts} failed ({describe(exc)}); "
-                f"retrying in {delay}s")
-            sleep(delay)
-
-
-def is_transient_fetch_error(exc):
-    # Network errors, timeouts, HTTP errors and garbled or empty responses are
-    # all retried: a missed day cannot be recovered, so waiting is cheap.
-    return isinstance(exc, (requests.RequestException, ValueError))
-
-
-def is_transient_db_error(exc):
-    if isinstance(exc, (mysql.connector.errors.InterfaceError,
-                        mysql.connector.errors.OperationalError)):
-        return True
-    return isinstance(exc, mysql.connector.Error) and exc.errno in TRANSIENT_DB_ERRNOS
-
-
-def fetch_results():
-    resp = requests.get(API_URL, timeout=HTTP_TIMEOUT)
+    resp = requests.get(API_URL.format(n=n), headers={"User-Agent": USER_AGENT},
+                        timeout=HTTP_TIMEOUT)
     resp.raise_for_status()
-    results = resp.json().get("results")
-    if not results:
+    data = resp.json()
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError(f"API response for page {n} contains no results list")
+    for result in data["results"]:
+        if not isinstance(result, dict) or any(f not in result for f in RESULT_FIELDS):
+            raise ValueError(f"API response for page {n} contains an incomplete result")
+    return data
+
+
+def fetch_first_page():
+    data = fetch_page(1)
+    if not data["results"]:
         raise ValueError("API response contains no results")
-    return results
+    return data
+
+
+def positive_int(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def fetch_all_pages(sleep=time.sleep):
+    """Fetch page 1 (mandatory), then pages 2..pages as announced by page 1.
+
+    Returns (results, meta). results holds the API results of all fetched
+    pages in page order. meta has count and pages as reported by the API (None
+    if missing), seiten_ok (pages fetched with results), fehlende_seiten
+    (pages that failed after their retries), bemerkungen (notes for the run
+    log), complete (False when pages are missing or not all were requested)
+    and start_utc / ende_utc of the crawl. A failure on page 1 is raised.
+    """
+    start_utc = utc_now()
+    first = retry(fetch_first_page, FETCH_RETRY_DELAYS, is_transient_fetch_error,
+                  "apewisdom.io fetch", sleep)
+    results = list(first["results"])
+    count = positive_int(first.get("count"))
+    pages = positive_int(first.get("pages"))
+    seiten_ok, missing, notes, complete = 1, [], [], True
+
+    if pages is None:
+        notes.append("API meldet keine Seitenzahl; nur Seite 1 abgerufen")
+        complete = False
+        last = 1
+    elif pages > MAX_PAGES:
+        notes.append(f"API meldet {pages} Seiten; nur {MAX_PAGES} abgerufen")
+        complete = False
+        last = MAX_PAGES
+    else:
+        last = pages
+
+    for n in range(2, last + 1):
+        sleep(PAGE_PAUSE)
+        try:
+            data = retry(functools.partial(fetch_page, n), PAGE_RETRY_DELAYS,
+                         is_transient_fetch_error, f"apewisdom.io fetch page {n}", sleep)
+        except Exception as exc:
+            log(f"Page {n} not fetched: {short_reason(exc)}")
+            missing.append(n)
+            continue
+        if not data["results"]:
+            # The list shrank while it was being crawled: later pages are empty too.
+            notes.append(f"Seite {n} leer, Abruf beendet")
+            break
+        seiten_ok += 1
+        results.extend(data["results"])
+
+    if missing:
+        complete = False
+    meta = {"count": count, "pages": pages, "seiten_ok": seiten_ok,
+            "fehlende_seiten": missing, "bemerkungen": notes, "complete": complete,
+            "start_utc": start_utc, "ende_utc": utc_now()}
+    return results, meta
 
 
 def to_rows(results, day):
@@ -115,16 +184,6 @@ def to_rows(results, day):
     return rows
 
 
-def connect_db():
-    return mysql.connector.connect(
-        host="localhost",
-        user=os.environ.get("DB_USER") or "root",
-        password=os.environ.get("DB_PASSWORD"),
-        database="apewisdom_database",
-        connection_timeout=10,
-    )
-
-
 def day_is_stored(cursor, day):
     cursor.execute(DAY_STORED_SQL, (day,))
     return bool(cursor.fetchall())
@@ -135,17 +194,16 @@ def today_already_stored(day):
     try:
         return day_is_stored(db.cursor(), day)
     finally:
-        try:
-            db.close()
-        except Exception:
-            pass
+        close_quietly(db)
 
 
-def write_rows(rows, day):
-    """Insert all rows in a single transaction.
+def write_rows(rows, day, run):
+    """Insert all rows and the run's sammel_lauf entry in a single transaction.
 
-    Returns the number of rows inserted, or None when data for the day was
-    stored in the meantime (then nothing is written).
+    Returns (rows inserted, run log error), or None when data for the day was
+    stored in the meantime (then nothing is written). The run log error is
+    None, or the reason the sammel_lauf entry could not be added because the
+    table is missing or not writable; the data is committed anyway.
     """
     db = connect_db()
     try:
@@ -165,74 +223,61 @@ def write_rows(rows, day):
                     return None
                 raise
             count += cursor.rowcount
-        db.commit()
-        return count
-    except BaseException:
-        # Best effort: on a lost connection the rollback fails too, and must
-        # not replace the original error. The server discards an uncommitted
-        # transaction anyway when the connection goes away.
+        run_log_error = None
         try:
-            db.rollback()
-        except Exception:
-            pass
+            insert_run(cursor, {**run, "zeilen": count})
+        except mysql.connector.Error as exc:
+            if exc.errno not in RUN_LOG_SKIPPABLE_ERRNOS:
+                raise
+            # Only the failed statement is undone; the rows stay in the transaction.
+            run_log_error = short_reason(exc)
+            log(f"Run log (sammel_lauf) not written: {run_log_error}")
+        db.commit()
+        return count, run_log_error
+    except BaseException:
+        rollback_quietly(db)
         raise
     finally:
-        try:
-            db.close()
-        except Exception:
-            pass
+        close_quietly(db)
 
 
-def error_type(exc):
-    # For Telegram errors only the type is logged: requests puts the request
-    # URL, and with it the bot token, into its error messages.
-    return type(exc).__name__
+def page_summary(meta):
+    pages = meta["pages"] if meta["pages"] is not None else "?"
+    count = meta["count"] if meta["count"] is not None else "?"
+    return f"{meta['seiten_ok']}/{pages} Seiten, count {count}"
 
 
-def short_reason(exc, limit=300):
-    reason = f"{type(exc).__name__}: {exc}"
-    return reason if len(reason) <= limit else reason[:limit - 3] + "..."
-
-
-def send_telegram_msg(message, sleep=time.sleep):
-    """Send a Telegram message; returns True on success and never raises."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        log("Telegram: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; message not sent")
-        return False
-
-    def post():
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
-            timeout=HTTP_TIMEOUT,
-        )
-        resp.raise_for_status()
-
-    try:
-        retry(post, TELEGRAM_RETRY_DELAYS, is_transient_fetch_error, "Telegram", sleep,
-              describe=error_type)
-        return True
-    except Exception as exc:
-        # Never let a notification failure hide the real outcome of the run.
-        log(f"Telegram: message not sent ({error_type(exc)})")
-        return False
+def run_notes(meta, stored):
+    """Remarks for the run log: missing pages, crawl notes, count mismatch."""
+    notes = []
+    if meta["fehlende_seiten"]:
+        notes.append("Seiten fehlen: " + ", ".join(map(str, meta["fehlende_seiten"])))
+    notes.extend(meta["bemerkungen"])
+    if meta["count"] is not None and stored != meta["count"]:
+        notes.append(f"count {meta['count']}, gespeichert {stored}")
+    return "; ".join(notes) or None
 
 
 def main(sleep=time.sleep):
     load_dotenv()
     today = date.today()
+    run = {"job": JOB, "datum": today, "start_utc": utc_now()}
     try:
         if retry(lambda: today_already_stored(today), DB_RETRY_DELAYS,
                  is_transient_db_error, "Database check", sleep):
             log(f"Data for {today} is already stored; nothing to do.")
+            record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
+                        "bemerkung": "Tag schon gespeichert"})
             return 0
-        results = retry(fetch_results, FETCH_RETRY_DELAYS, is_transient_fetch_error,
-                        "apewisdom.io fetch", sleep)
+        results, meta = fetch_all_pages(sleep)
         rows = to_rows(results, today)
-        count = retry(lambda: write_rows(rows, today), DB_RETRY_DELAYS,
-                      is_transient_db_error, "Database write", sleep)
+        log(f"{len(rows)} tickers from {page_summary(meta)}")
+        run.update(status="ok" if meta["complete"] else "teilweise",
+                   ende_utc=meta["ende_utc"], api_count=meta["count"],
+                   api_pages=meta["pages"], seiten_ok=meta["seiten_ok"],
+                   bemerkung=run_notes(meta, len(rows)))
+        written = retry(lambda: write_rows(rows, today, run), DB_RETRY_DELAYS,
+                        is_transient_db_error, "Database write", sleep)
     except Exception as exc:
         traceback.print_exc()
         log("Update failed.")
@@ -241,16 +286,27 @@ def main(sleep=time.sleep):
             f"Grund: {html.escape(short_reason(exc))}",
             sleep,
         )
+        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
+                    "bemerkung": short_reason(exc)})
         return 1
 
-    if count is None:
+    if written is None:
         log(f"Data for {today} was stored by another run meanwhile; nothing written.")
+        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
+                    "bemerkung": "Tag von einem anderen Lauf gespeichert"})
         return 0
-    log(f"{count} Datensätze wurden eingefügt.")
-    send_telegram_msg(
-        f"Update durchgeführt: {count} Datensätze erfolgreich in MYSQL gespeichert!",
-        sleep,
-    )
+    count, run_log_error = written
+    log(f"{count} Datensätze wurden eingefügt ({page_summary(meta)}).")
+    if meta["complete"]:
+        message = (f"Update durchgeführt: {count} Datensätze erfolgreich in MYSQL "
+                   f"gespeichert! ({page_summary(meta)})")
+    else:
+        message = (f"Update unvollständig: {count} Datensätze in MYSQL gespeichert "
+                   f"({page_summary(meta)}).\n{html.escape(run['bemerkung'] or '')}")
+    if run_log_error:
+        message += ("\nWarnung: Lauf nicht in sammel_lauf protokolliert: "
+                    f"{html.escape(run_log_error)}")
+    send_telegram_msg(message, sleep)
     return 0
 
 

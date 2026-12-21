@@ -7,7 +7,11 @@ Run once a day from cron (see the README's Backup section). The script:
    ``<backup dir>/apewisdom_database_YYYY-MM-DD.sql.gz``;
 2. verifies the new file (gzip integrity, minimum size, mysqldump's
    ``-- Dump completed`` trailer); if anything failed, nothing is deleted;
-3. sends the file silently to the Telegram chat via the bot's sendDocument;
+3. sends the file silently to the Telegram chat via the bot's sendDocument.
+   Above ``WARN_BYTES`` (35 MB) a warning message is sent first, as the dump
+   nears Telegram's 50 MB limit for bot uploads; above ``LIMIT_BYTES`` (50 MB)
+   the upload is skipped and the run fails with a clear message (the local
+   backup is kept and rotation still runs);
 4. rotates the backup dir: keeps the newest 14 daily backups plus the newest
    backup of each of the last 12 calendar months and deletes the rest. Only
    files named ``apewisdom_database_YYYY-MM-DD.sql`` (legacy, uncompressed) or
@@ -44,6 +48,11 @@ DUMP_TRAILER = b"-- Dump completed"
 BACKUP_RE = re.compile(r"^" + re.escape(DB_NAME) + r"_(\d{4}-\d{2}-\d{2})\.sql(\.gz)?$")
 TELEGRAM_API = "https://api.telegram.org"
 UPLOAD_ATTEMPTS = 3
+# Telegram bots may upload files of at most 50 MB with sendDocument
+# (https://core.telegram.org/bots/api#senddocument). Decimal megabytes keep a
+# safety margin below the limit.
+LIMIT_BYTES = 50 * 1000 * 1000
+WARN_BYTES = 35 * 1000 * 1000
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
@@ -280,6 +289,21 @@ def send_message(config: dict[str, str], text: str) -> None:
 # Main
 # --------------------------------------------------------------------------
 
+def megabytes(size: int) -> str:
+    return f"{size / 1000 / 1000:.1f} MB"
+
+
+def warn_size(config: dict[str, str], today: date, size: int) -> None:
+    """Warn (notifying) that the backup nears Telegram's upload limit; never raises."""
+    text = (f"⚠️ {DB_NAME} backup {today.isoformat()} is {megabytes(size)}: Telegram accepts at most "
+            f"{megabytes(LIMIT_BYTES)}, so the backup needs to be split soon. Uploading it this time.")
+    print(text)
+    try:
+        send_message(config, text)
+    except BackupError as exc:
+        print(f"could not send size warning: {exc}", file=sys.stderr)
+
+
 def run(backup_dir: Path, config: dict[str, str], today: date, dry_run: bool,
         min_bytes: int = DEFAULT_MIN_BYTES) -> None:
     final = backup_dir / f"{DB_NAME}_{today.isoformat()}.sql.gz"
@@ -299,15 +323,23 @@ def run(backup_dir: Path, config: dict[str, str], today: date, dry_run: bool,
     finally:
         if partial.exists():
             partial.unlink()
-    size_kb = final.stat().st_size / 1024
+    size = final.stat().st_size
+    size_kb = size / 1024
     print(f"wrote {final} ({size_kb:.0f} KB)")
 
     upload_error = None
-    try:
-        send_document(config, final, f"{DB_NAME} backup {today.isoformat()} ({size_kb:.0f} KB)")
-        print("sent to Telegram")
-    except BackupError as exc:
-        upload_error = exc
+    if size > LIMIT_BYTES:
+        upload_error = BackupError(
+            f"backup is {megabytes(size)}, over Telegram's {megabytes(LIMIT_BYTES)} upload limit: "
+            f"not sent to Telegram, the local copy {final} is kept; the backup needs to be split")
+    else:
+        if size > WARN_BYTES:
+            warn_size(config, today, size)
+        try:
+            send_document(config, final, f"{DB_NAME} backup {today.isoformat()} ({size_kb:.0f} KB)")
+            print("sent to Telegram")
+        except BackupError as exc:
+            upload_error = exc
 
     # The new backup is verified, so the local rotation is safe even if the upload failed.
     rotate(backup_dir, today, dry_run=False)
