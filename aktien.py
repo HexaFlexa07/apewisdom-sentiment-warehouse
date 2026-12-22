@@ -17,17 +17,20 @@ night. The tickers of the newest collection day (daten_sammlung) are asked
 - otherwise every OTHER_INTERVAL_DAYS days (3).
 
 Each night's queue is ordered by priority: never asked, then the due daily
-class (longest unasked first), then the rest. All Massive calls go through the
-shared pacing (5/min across processes), and the run stops before RUN_END
-(06:30 Berlin; at most MAX_RUN_HOURS for a manual run); tickers not reached
-carry over to the next night. One row per ticker and day goes into
+class, then the rest; within a class the longest unasked come first, so on
+nights with more due tickers than calls the carry-over rotates fairly. All
+Massive calls go through the shared pacing (5/min across processes), and the
+run stops before RUN_END (06:30 Berlin; at most MAX_RUN_HOURS for a manual
+run); tickers not reached carry over to the next night. On days with many
+tickers the daily class may therefore only be refreshed every 2nd day. One row per ticker and day goes into
 aktien_snapshot (plain INSERT, never updated); Date is the US date of the
 fetch, matching that evening's kurs_taeglich row. A ticker without shares
 (ETF) is stored with empty values and is not an error.
 
 The run is logged to sammel_lauf (job 'aktien'). Telegram only when the run
-failed, or was partial: tickers failed, or a never-asked or daily-class ticker
-was not reached before the deadline.
+failed, or was partial: tickers failed, or a never-asked ticker was not
+reached before the deadline. Daily-class and other tickers carried over to
+the next night are normal (status ok, the count is in the remark).
 """
 
 import argparse
@@ -342,10 +345,11 @@ def collect(day, run, sleep, clock, deadline_utc):
              f"(neu {done[0]}/{counts[0]}, täglich {done[1]}/{counts[1]}, "
              f"übrige {done[2]}/{counts[2]})"]
     if stop:
-        notes.append(f"Abbruch: {stop}; {sum(left.values())} verschoben auf die nächste Nacht")
+        notes.append(f"Abbruch: {stop}; {sum(left.values())} verschoben auf die nächste Nacht "
+                     f"(neu {left[0]}, täglich {left[1]}, übrige {left[2]})")
     if failed:
         notes.append(f"{len(failed)} fehlgeschlagen: {', '.join(failed[:15])}")
-    partial = bool(failed) or left[0] > 0 or left[1] > 0
+    partial = bool(failed) or left[0] > 0
     status = "teilweise" if partial else "ok"
     run.update(status=status, ende_utc=utc_now(), api_count=client.calls,
                bemerkung="; ".join(notes))

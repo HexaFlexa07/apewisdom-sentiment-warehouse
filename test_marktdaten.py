@@ -10,7 +10,7 @@ import io
 import os
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
 
@@ -483,6 +483,12 @@ class MarktdatenMainTest(unittest.TestCase):
         with contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
             return marktdaten.main(list(argv), sleep=self.sleeps.append)
 
+    def run_prices(self, *argv):
+        """A run whose edgar job finds every index day of the last weeks handled."""
+        for n in range(21):
+            self.db.runs.append({"job": "edgar", "datum": DAY - timedelta(days=n), "status": "ok"})
+        return self.run_main(*argv)
+
     def runs(self, job):
         return [r for r in self.db.runs if r["job"] == job]
 
@@ -501,10 +507,10 @@ class MarktdatenMainTest(unittest.TestCase):
         self.post.assert_not_called()      # Telegram only on failure
 
     def test_stored_day_is_not_fetched_again(self):
-        self.assertEqual(self.run_main("--skip-edgar"), 0)
+        self.assertEqual(self.run_prices(), 0)
         before = dict(self.db.tables["kurs_taeglich"])
         calls = len(self.http.calls)
-        self.assertEqual(self.run_main("--skip-edgar"), 0)
+        self.assertEqual(self.run_prices(), 0)
         self.assertEqual(len(self.http.calls), calls)
         self.assertEqual(self.db.tables["kurs_taeglich"], before)
         self.assertEqual([r["status"] for r in self.runs("kurse")], ["ok", "uebersprungen"])
@@ -514,14 +520,14 @@ class MarktdatenMainTest(unittest.TestCase):
                "USD", "old", 0)
         key = ("GME", "DIVIDENDE", date(2026, 12, 16), "MASSIVE")
         self.db.tables["kapitalmassnahme"][key] = old
-        self.assertEqual(self.run_main("--skip-edgar"), 0)
+        self.assertEqual(self.run_prices(), 0)
         self.assertEqual(self.db.tables["kapitalmassnahme"][key], old)
         self.assertEqual(self.runs("kurse")[0]["zeilen"], 5)
 
     def test_empty_weekend_day_is_skipped(self):
         self.grouped = []
         saturday = date(2026, 12, 19)
-        self.assertEqual(self.run_main("--date", "2026-12-19", "--skip-edgar"), 0)
+        self.assertEqual(self.run_prices("--date", "2026-12-19"), 0)
         self.assertEqual(self.sleeps, [])
         (run,) = self.runs("kurse")
         self.assertEqual((run["status"], run["datum"]), ("uebersprungen", saturday))
@@ -531,25 +537,25 @@ class MarktdatenMainTest(unittest.TestCase):
 
     def test_empty_weekday_is_asked_again_then_skipped(self):
         self.grouped = []
-        self.assertEqual(self.run_main("--skip-edgar"), 0)
+        self.assertEqual(self.run_prices(), 0)
         self.assertEqual(self.sleeps, list(marktdaten.EMPTY_RETRY_DELAYS))
         self.assertEqual(self.runs("kurse")[0]["status"], "uebersprungen")
         self.post.assert_not_called()
 
     def test_manual_past_day_is_marked_reconstructed(self):
         self.db.collected[date(2026, 12, 16)] = ["GME"]
-        self.assertEqual(self.run_main("--date", "2026-12-16", "--skip-edgar"), 0)
+        self.assertEqual(self.run_prices("--date", "2026-12-16"), 0)
         self.assertEqual({r[11] for r in self.db.rows("kurs_taeglich")}, {1})
 
     def test_no_collection_stores_only_benchmarks(self):
         self.db.collected = {}
-        self.assertEqual(self.run_main("--skip-edgar"), 0)
+        self.assertEqual(self.run_prices(), 0)
         self.assertEqual({r[1] for r in self.db.rows("kurs_taeglich")}, {"SPY", "IWM"})
         self.assertEqual(self.runs("kurse")[0]["status"], "uebersprungen")
 
     def test_failed_corporate_actions_store_prices_as_partial(self):
         self.http.route("/stocks/v1/dividends", lambda u, p: FakeResponse(403, {}))
-        self.assertEqual(self.run_main("--skip-edgar"), 0)
+        self.assertEqual(self.run_prices(), 0)
         self.assertEqual(len(self.db.rows("kurs_taeglich")), 4)
         self.assertEqual(self.runs("kurse")[0]["status"], "teilweise")
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
@@ -557,7 +563,7 @@ class MarktdatenMainTest(unittest.TestCase):
 
     def test_massive_failure_is_reported_without_the_key(self):
         self.http.route("/v2/aggs/grouped", lambda u, p: FakeResponse(401, {}))
-        self.assertEqual(self.run_main("--skip-edgar"), 1)
+        self.assertEqual(self.run_prices(), 1)
         (run,) = self.runs("kurse")
         self.assertEqual(run["status"], "fehler")
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
@@ -601,13 +607,35 @@ class MarktdatenMainTest(unittest.TestCase):
 
     def test_edgar_partial_when_companyfacts_fail(self):
         self.http.route("companyfacts/CIK0001326380", lambda u, p: FakeResponse(500))
-        self.assertEqual(self.run_main("--skip-edgar"), 0)
         self.assertEqual(self.run_main(), 0)
         run = [r for r in self.runs("edgar") if r["datum"] == date(2026, 12, 17)][0]
         self.assertEqual(run["status"], "teilweise")
         self.assertIn("1326380", run["bemerkung"])
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
         self.assertIn("EDGAR 2026-12-18 unvollständig", text)
+
+
+    def test_edgar_failure_is_logged_with_the_index_day(self):
+        real = marktdaten.write_rows
+
+        def write_rows(batches, run):
+            if run["job"] == "edgar":
+                raise sammel_common.mysql.connector.errors.ProgrammingError(
+                    msg="INSERT command denied", errno=1142)
+            return real(batches, run)
+
+        with mock.patch.object(marktdaten, "write_rows", write_rows):
+            self.assertEqual(self.run_main(), 1)
+        failed = [r for r in self.runs("edgar") if r["status"] == "fehler"]
+        self.assertEqual([r["datum"] for r in failed], [date(2026, 12, 17)])
+        self.assertIn("INSERT command denied", failed[0]["bemerkung"])
+        self.assertNotIn(DAY, {r["datum"] for r in self.runs("edgar")})
+        (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
+        self.assertIn("EDGAR 2026-12-18 fehlgeschlagen", text)
+        # the day is not done: the next run handles it again
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.runs("edgar")[-1]["datum"], date(2026, 12, 17))
+        self.assertEqual(self.runs("edgar")[-1]["status"], "ok")
 
 
 if __name__ == "__main__":

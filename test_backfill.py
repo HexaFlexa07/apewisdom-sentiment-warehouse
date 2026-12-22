@@ -113,15 +113,6 @@ class ReconstructTest(unittest.TestCase):
                                          [rec(D(2026, 9, 30), D(2026, 11, 5), 50_000_000)], [], "t")
         self.assertEqual(rows, [])
 
-    def test_implausible_against_the_vendor_market_cap(self):
-        rows = backfill_mcap.reconstruct("ADR", {D(2026, 12, 1): 10.0, D(2026, 12, 2): 10.0},
-                                         [rec(D(2026, 9, 30), D(2026, 11, 5), 700_000_000)], [],
-                                         "t")
-        self.assertIsNone(backfill_mcap.implausible(rows, (D(2026, 12, 2), 6e9)))
-        self.assertEqual(backfill_mcap.implausible(rows, (D(2026, 12, 2), 1e9)),
-                         "edgar_vs_massive_7.00")
-        self.assertIsNone(backfill_mcap.implausible(rows, None))
-
 
 # --------------------------------------------------------------------------
 # backfill_kurse
@@ -242,8 +233,8 @@ def add_mcap_handlers(db):
                                                       default=None),)])
     db.handle(bm.SPLITS_SQL, lambda d, p: [(r[0], r[2], r[4], r[5])
                                            for r in d.rows("kapitalmassnahme") if r[1] == "split"])
-    db.handle(bm.VENDOR_SQL, lambda d, p: [
-        (r[1], r[0], r[5]) for r in d.rows("aktien_snapshot") if r[5]])
+    db.handle(bm.FOREIGN_CIKS_SQL, lambda d, p: [
+        (c,) for c in {r[0] for r in d.rows("edgar_aktien") if r[6] in bm.FOREIGN_FORMS}])
     db.handle(bm.EXISTING_SQL, lambda d, p: [
         (r[0], r[1]) for r in d.rows("mcap_rekonstruiert") if r[2] == p[0] and p[1] <= r[0] <= p[2]])
 
@@ -260,10 +251,6 @@ class BackfillMcapMainTest(unittest.TestCase):
                 self.db.tables["kurs_taeglich"][(day, ticker, "MASSIVE_BACKFILL")] = (
                     day, ticker, "massive_backfill", None, None, None, Decimal(str(close)),
                     None, None, None, "t", 1)
-        # Massive's market cap for the ADR is 7x below EDGAR x price: discarded
-        self.db.tables["aktien_snapshot"][(D(2025, 12, 2), "ADR", "MASSIVE")] = (
-            D(2025, 12, 2), "ADR", "massive", None, None, Decimal("1000000000"), None, "ADRC",
-            "t", 0)
         self.http = FakeHttp()
         self.http.route("company_tickers.json", lambda u, p: FakeResponse(200, {
             "0": {"cik_str": 1326380, "ticker": "GME", "title": "GameStop"},
@@ -305,7 +292,8 @@ class BackfillMcapMainTest(unittest.TestCase):
         (run,) = self.db.runs
         self.assertEqual((run["job"], run["status"], run["zeilen"], run["datum"]),
                          ("backfill_mcap", "ok", 3, D(2025, 12, 2)))
-        self.assertIn("1 Ticker verworfen: ADR: edgar_vs_massive_7.00", run["bemerkung"])
+        # the ADR's count comes from a 20-F: its share basis is unknown, it is skipped
+        self.assertIn("1 Ticker verworfen: ADR: 20-F/40-F (CIK 777)", run["bemerkung"])
         self.post.assert_not_called()
 
     def test_rerun_adds_nothing_and_fetches_no_known_cik(self):
@@ -326,7 +314,7 @@ class BackfillMcapMainTest(unittest.TestCase):
 
     def test_empty_price_table_fails(self):
         self.db.tables["kurs_taeglich"].clear()
-        self.assertEqual(self.run_main("--skip-edgar"), 1)
+        self.assertEqual(self.run_main(), 1)
         self.assertEqual(self.db.runs[-1]["status"], "fehler")
 
 

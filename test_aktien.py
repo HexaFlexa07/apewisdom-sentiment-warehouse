@@ -199,7 +199,7 @@ class AktienMainTest(unittest.TestCase):
         self.now = 1_000_000.0
         self.sleeps = []
         patches = [
-            mock.patch.dict(os.environ, {"MASSIVE_PACING_FILE": path}),
+            mock.patch.object(marktquellen, "DEFAULT_PACING_FILE", path),
             mock.patch.object(sammel_common.mysql.connector, "connect", side_effect=self.db.connect),
             mock.patch.object(marktquellen.requests, "get", side_effect=self.http.get),
             mock.patch.object(sammel_common.requests, "post"),
@@ -282,6 +282,27 @@ class AktienMainTest(unittest.TestCase):
         self.db.collected[self.day] = list(self.db.collected[DAY])
         self.assertEqual(self.run_main(deadline_seconds=40), 0)
         self.assertEqual(sorted(self.stored(self.day)), ["T5", "T6", "T7"])
+
+    def test_daily_class_carry_over_rotates_without_alert(self):
+        self.db.collected[DAY] = [f"T{i}" for i in range(8)]
+        self.overviews = {f"T{i}": overview(f"T{i}", mcap=1e9, shares=10_000_000)
+                          for i in range(8)}
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.stored()), 8)
+        # more daily tickers than calls: the rest waits, the run is normal
+        for n in (1, 2):
+            self.day = DAY + timedelta(days=n)
+            self.db.collected[self.day] = list(self.db.collected[DAY])
+            self.assertEqual(self.run_main(deadline_seconds=60), 0)  # calls at 13..52 s
+        self.assertEqual(sorted(self.stored(DAY + timedelta(days=1))), ["T0", "T1", "T2", "T3"])
+        # the longest unasked come first the next night
+        self.assertEqual(sorted(self.stored(DAY + timedelta(days=2))), ["T4", "T5", "T6", "T7"])
+        run = self.db.runs[-1]
+        self.assertEqual(run["status"], "ok")
+        self.assertIn("täglich 4/8", run["bemerkung"])
+        self.assertIn("4 verschoben auf die nächste Nacht (neu 0, täglich 4, übrige 0)",
+                      run["bemerkung"])
+        self.post.assert_not_called()
 
     def test_only_rest_class_left_is_a_normal_carry_over(self):
         self.assertEqual(self.run_main(), 0)

@@ -25,16 +25,17 @@ The result is COMPUTED, not observed, and goes only into mcap_rekonstruiert
      point-in-time view. Isolated outliers (> 40% from both neighbours) are
      dropped.
    - results below $1M are taken as measurement errors and not stored.
-   - plausibility (replaces round 2's Yahoo check): where aktien.py has a
-     Massive market cap for the ticker, a reconstruction that differs from it
-     by more than 2.5x on that day is discarded for the whole ticker (typical
-     cause: ADRs, where EDGAR counts ordinary shares, not ADS).
+   - foreign filers (replaces round 2's Yahoo check): a CIK with any share
+     count from a 20-F or 40-F (or amendment) is skipped, because the basis
+     of its count is unknown (ADRs: EDGAR counts ordinary shares, not ADS).
+     The rule depends only on the EDGAR facts, not on other tables or on
+     when the script runs.
 
 Idempotent: existing (Date, Ticker, methode) rows are skipped, so running it
 again later only adds new days.
 
     python3 backfill_mcap.py
-    python3 backfill_mcap.py --from 2025-11-11 --to 2026-12-21 --skip-edgar
+    python3 backfill_mcap.py --from 2025-11-11 --to 2026-12-21
 """
 
 import argparse
@@ -86,12 +87,12 @@ FIRST_DAY = "2025-11-11"
 
 STALE_DAYS = 400                  # share counts older than this are not used
 MIN_MCAP = 1_000_000              # below: measurement error
-MAX_DEVIATION = math.log(2.5)     # plausibility against the vendor market cap
 BASIS_OFF = math.log(2)           # a count this far from its neighbours ...
 BASIS_FIXED = math.log(1.5)       # ... is corrected if a split factor brings it this close
 BASIS_SPLIT_WINDOW = 90           # days between the count's as-of date and the split
 OUTLIER = 0.4                     # log distance to both neighbours: isolated outlier
 NEIGHBOURS = 3
+FOREIGN_FORMS = ("20-F", "40-F", "20-F/A", "40-F/A")   # share basis unknown: skipped
 
 EDGAR_CIKS_SQL = "SELECT DISTINCT cik FROM edgar_aktien"
 EDGAR_ROWS_SQL = "SELECT cik, accn, konzept, stichtag, wert, eingereicht FROM edgar_aktien"
@@ -100,11 +101,8 @@ CLOSES_SQL = """SELECT Date, Ticker, close_ FROM kurs_taeglich
 MAX_KURS_DAY_SQL = "SELECT MAX(Date) FROM kurs_taeglich"
 SPLITS_SQL = """SELECT Ticker, stichtag, split_von, split_zu FROM kapitalmassnahme
     WHERE art = 'split' ORDER BY stichtag, quelle"""
-VENDOR_SQL = """SELECT s.Ticker, s.Date, s.market_cap FROM aktien_snapshot s
-    JOIN (SELECT Ticker, MAX(Date) AS d FROM aktien_snapshot
-          WHERE quelle = 'massive' AND market_cap > 0 GROUP BY Ticker) m
-      ON s.Ticker = m.Ticker AND s.Date = m.d
-    WHERE s.quelle = 'massive'"""
+FOREIGN_CIKS_SQL = ("SELECT DISTINCT cik FROM edgar_aktien WHERE formular IN ("
+                    + ", ".join(f"'{form}'" for form in FOREIGN_FORMS) + ")")
 EXISTING_SQL = """SELECT Date, Ticker FROM mcap_rekonstruiert
     WHERE methode = %s AND Date >= %s AND Date <= %s"""
 INSERT_SQL = """INSERT INTO mcap_rekonstruiert
@@ -206,22 +204,6 @@ def reconstruct(ticker, closes, records, splits, created):
     return rows
 
 
-def implausible(rows, vendor):
-    """A note when the reconstruction differs from the vendor market cap
-    (vendor_day, market_cap) by more than 2.5x on the newest day up to
-    vendor_day, else None."""
-    if not vendor or not rows:
-        return None
-    vendor_day, vendor_mcap = vendor
-    before = [r for r in rows if r[0] <= vendor_day]
-    if not before or not vendor_mcap or vendor_mcap <= 0:
-        return None
-    ratio = float(before[-1][8]) / float(vendor_mcap)
-    if abs(math.log(ratio)) > MAX_DEVIATION:
-        return f"edgar_vs_massive_{ratio:.2f}"
-    return None
-
-
 # --------------------------------------------------------------------------
 # Database and EDGAR
 # --------------------------------------------------------------------------
@@ -246,7 +228,7 @@ def rows_of(cursor, sql, params=()):
     return [tuple(r) for r in cursor.fetchall()]
 
 
-def fetch_edgar(sec, sleep, refetch, day):
+def fetch_edgar(sec, sleep, day):
     """Step 1; returns (CIKs fetched, facts inserted, CIKs failed)."""
     everyone = db_call(lambda c: fetch_column(c, ALL_TICKERS_SQL), sleep)
     mapping = db_call(lambda c: rows_of(c, TICKER_CIK_SQL), sleep)
@@ -255,7 +237,7 @@ def fetch_edgar(sec, sleep, refetch, day):
         db_call(lambda c: insert_new(c, TICKER_CIK_INSERT_SQL, new), sleep)
     current = latest_ciks(mapping + new)
     ciks = sorted({current[ticker_key(t)] for t in everyone if ticker_key(t) in current})
-    have = set() if refetch else set(db_call(lambda c: fetch_column(c, EDGAR_CIKS_SQL), sleep))
+    have = set(db_call(lambda c: fetch_column(c, EDGAR_CIKS_SQL), sleep))
     todo = [cik for cik in ciks if cik not in have]
     log(f"EDGAR: {len(ciks)} CIKs of collected tickers, {len(todo)} to fetch")
     inserted, failed = 0, []
@@ -290,14 +272,14 @@ def load_inputs(cursor, first, last):
     for cik, accn, konzept, stichtag, wert, filed in rows_of(cursor, EDGAR_ROWS_SQL):
         edgar.setdefault(cik, []).append((accn, konzept, stichtag, wert, filed))
     mapping = rows_of(cursor, TICKER_CIK_SQL)
-    vendor = {ticker_key(t): (d, float(m)) for t, d, m in rows_of(cursor, VENDOR_SQL)}
+    foreign = set(fetch_column(cursor, FOREIGN_CIKS_SQL))
     existing = {(d, ticker_key(t)) for d, t in rows_of(cursor, EXISTING_SQL, (METHODE, first, last))}
-    return closes, splits, edgar, mapping, vendor, existing
+    return closes, splits, edgar, mapping, foreign, existing
 
 
 def compute(first, last, sleep):
     """Step 2; returns (rows inserted, tickers with rows, tickers discarded, notes)."""
-    closes, splits, edgar, mapping, vendor, existing = db_call(
+    closes, splits, edgar, mapping, foreign, existing = db_call(
         lambda c: load_inputs(c, first, last), sleep)
     created = utc_now()
     inserted = with_rows = 0
@@ -315,14 +297,12 @@ def compute(first, last, sleep):
                 by_cik.setdefault(cik, {})[day] = prices[day]
         rows = []
         for cik, part in by_cik.items():
+            if cik in foreign:
+                discarded.append(f"{ticker}: 20-F/40-F (CIK {cik})")
+                continue
             records = share_records(edgar.get(cik, []))
             if records:
                 rows += reconstruct(ticker, part, records, splits.get(key, []), created)
-        rows.sort(key=lambda r: r[0])
-        note = implausible(rows, vendor.get(key))
-        if note:
-            discarded.append(f"{ticker}: {note}")
-            continue
         rows = [r for r in rows if (r[0], key) not in existing]
         if rows:
             with_rows += 1
@@ -343,10 +323,6 @@ def main(argv=None, sleep=time.sleep):
                         help=f"first day YYYY-MM-DD (default {FIRST_DAY})")
     parser.add_argument("--to", dest="last", type=parse_day,
                         help="last day YYYY-MM-DD (default: the newest day in kurs_taeglich)")
-    parser.add_argument("--skip-edgar", action="store_true",
-                        help="use the stored EDGAR facts, fetch nothing")
-    parser.add_argument("--refetch-edgar", action="store_true",
-                        help="fetch companyfacts also for CIKs that already have facts")
     args = parser.parse_args(argv)
     load_dotenv()
     run = {"job": JOB, "datum": args.last or us_market_day(), "start_utc": utc_now()}
@@ -355,14 +331,11 @@ def main(argv=None, sleep=time.sleep):
         if last is None:
             raise ValueError("kurs_taeglich is empty: run backfill_kurse.py first")
         run["datum"] = last
-        failed, notes = [], []
-        if not args.skip_edgar:
-            fetched, facts, failed = fetch_edgar(SecClient(sleep=sleep), sleep,
-                                                 args.refetch_edgar, us_market_day())
-            notes.append(f"EDGAR: {fetched} CIKs abgerufen, {facts} Fakten")
-            if failed:
-                notes.append(f"{len(failed)} CIKs fehlgeschlagen: "
-                             + ", ".join(map(str, failed[:15])))
+        fetched, facts, failed = fetch_edgar(SecClient(sleep=sleep), sleep, us_market_day())
+        notes = [f"EDGAR: {fetched} CIKs abgerufen, {facts} Fakten"]
+        if failed:
+            notes.append(f"{len(failed)} CIKs fehlgeschlagen: "
+                         + ", ".join(map(str, failed[:15])))
         inserted, tickers, discarded = compute(args.first, last, sleep)
     except (Exception, KeyboardInterrupt) as exc:
         traceback.print_exc()

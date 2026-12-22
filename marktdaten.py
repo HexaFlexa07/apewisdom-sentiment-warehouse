@@ -17,7 +17,8 @@ edgar   SEC EDGAR daily index of the previous days: for every collected
         ticker's CIK that filed a 10-Q/10-K/20-F/40-F (or an amendment), the
         share counts from companyfacts go into edgar_aktien with their filing
         date. ticker_cik is refreshed from SEC's ticker list first. One
-        sammel_lauf entry per index day handled; a day whose index is not
+        sammel_lauf entry per index day handled (these entries mark the day
+        as done), none when no index day is due; a day whose index is not
         published yet is tried again by the next run.
 
 Rows are written with plain INSERTs and never updated; a stored key is
@@ -276,30 +277,35 @@ def edgar_index_day(sec, index_day, ref_day, ciks, sleep):
     """Handle one EDGAR index day; returns its status, or None when the index
     is not published yet (no run entry, tried again next time)."""
     run = {"job": JOB_EDGAR, "datum": index_day, "start_utc": utc_now()}
+    # An exception while an index day is handled is logged here with that
+    # index day as datum; one before any index day (inputs, ticker_cik) is
+    # logged by run_job with ref_day.
+    step = "Index"
     try:
         index = sec.daily_index(index_day)
+        if index is None:
+            if (ref_day - index_day).days <= EDGAR_INDEX_GRACE_DAYS:
+                log(f"EDGAR index for {index_day} not published yet; tried again next run")
+                return None
+            record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
+                        "bemerkung": "kein EDGAR-Index (Feiertag)"})
+            return "uebersprungen"
+        step = "Fakten"
+        filers = filing_ciks(index, ciks)
+        rows, failed = fetch_facts(sec, filers, utc_now())
+        status = "teilweise" if failed else "ok"
+        notes = [f"{len(filers)} gesammelte CIKs mit 10-Q/10-K/20-F/40-F"]
+        if failed:
+            notes.append("companyfacts fehlgeschlagen: " + ", ".join(map(str, failed[:20])))
+        done = {**run, "status": status, "ende_utc": utc_now(), "api_count": len(index),
+                "seiten_ok": len(filers), "bemerkung": "; ".join(notes)}
+        count = retry(lambda: write_rows([(EDGAR_INSERT_SQL, rows)], done), DB_RETRY_DELAYS,
+                      is_transient_db_error, "Database write", sleep)
     except Exception as exc:
         traceback.print_exc()
         record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": f"Index: {short_reason(exc)}"})
+                    "bemerkung": f"{step}: {short_reason(exc)}"})
         return "fehler"
-    if index is None:
-        if (ref_day - index_day).days <= EDGAR_INDEX_GRACE_DAYS:
-            log(f"EDGAR index for {index_day} not published yet; tried again next run")
-            return None
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
-                    "bemerkung": "kein EDGAR-Index (Feiertag)"})
-        return "uebersprungen"
-    filers = filing_ciks(index, ciks)
-    rows, failed = fetch_facts(sec, filers, utc_now())
-    status = "teilweise" if failed else "ok"
-    notes = [f"{len(filers)} gesammelte CIKs mit 10-Q/10-K/20-F/40-F"]
-    if failed:
-        notes.append("companyfacts fehlgeschlagen: " + ", ".join(map(str, failed[:20])))
-    run.update(status=status, ende_utc=utc_now(), api_count=len(index), seiten_ok=len(filers),
-               bemerkung="; ".join(notes))
-    count = retry(lambda: write_rows([(EDGAR_INSERT_SQL, rows)], run), DB_RETRY_DELAYS,
-                  is_transient_db_error, "Database write", sleep)
     log(f"EDGAR {index_day}: {len(filers)} filers of interest, {count} new share facts"
         f"{f', {len(failed)} failed' if failed else ''}.")
     return status
@@ -330,7 +336,8 @@ def collect_edgar(ref_day, sleep):
 
 def run_job(job, day, label, func, sleep):
     """Run one job; failures and partial runs are reported via Telegram, an
-    exception is also logged to sammel_lauf. Returns False if the job failed."""
+    exception is also logged to sammel_lauf with datum day. Returns False if
+    the job failed."""
     start = utc_now()
     try:
         status, message, notes = func()
@@ -355,8 +362,6 @@ def main(argv=None, sleep=time.sleep):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--date", type=parse_day,
                         help="US trading day YYYY-MM-DD (default: the newest one available)")
-    parser.add_argument("--skip-edgar", action="store_true",
-                        help="only prices and splits/dividends")
     args = parser.parse_args(argv)
 
     load_dotenv()
@@ -373,9 +378,8 @@ def main(argv=None, sleep=time.sleep):
 
     ok = run_job(JOB_KURSE, day, f"Kurse {day}",
                  lambda: collect_prices(day, rekonstruiert, client, sleep), sleep)
-    if not args.skip_edgar:
-        ok = run_job(JOB_EDGAR, day, f"EDGAR {day}", lambda: collect_edgar(day, sleep),
-                     sleep) and ok
+    ok = run_job(JOB_EDGAR, day, f"EDGAR {day}", lambda: collect_edgar(day, sleep),
+                 sleep) and ok
     return 0 if ok else 1
 
 

@@ -50,7 +50,6 @@ DATA_READY_NY = dtime(20, 15)
 # 5 calls per minute: at least 13 s between any two Massive calls, across all
 # processes (5 calls never fit into less than 52 s, a 6th comes after 65 s).
 MASSIVE_MIN_INTERVAL = 13.0
-PACING_FILE_ENV = "MASSIVE_PACING_FILE"
 DEFAULT_PACING_FILE = os.path.join(tempfile.gettempdir(), "apewisdom-massive-pacing")
 
 # Seconds before each retry of a failed Massive call (about 8.5 minutes).
@@ -204,7 +203,7 @@ class MassivePacer:
 
     def __init__(self, path=None, interval=MASSIVE_MIN_INTERVAL, sleep=time.sleep,
                  clock=time.time):
-        self.path = path or os.environ.get(PACING_FILE_ENV) or DEFAULT_PACING_FILE
+        self.path = path or DEFAULT_PACING_FILE
         self.interval = interval
         self.sleep = sleep
         self.clock = clock
