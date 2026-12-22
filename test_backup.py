@@ -200,6 +200,49 @@ class RunTest(unittest.TestCase):
         self.assertIn(gz(TODAY), self.files())
         self.assertEqual(len(self.files()), 14 + 2 + 1)
 
+    def run_with_size_limits(self, warn, limit, send_message=None):
+        with mock.patch.object(backup, "dump_database", side_effect=self.fake_dump), \
+                mock.patch.object(backup, "send_document") as send, \
+                mock.patch.object(backup, "send_message", side_effect=send_message) as notify, \
+                mock.patch.object(backup, "WARN_BYTES", warn), \
+                mock.patch.object(backup, "LIMIT_BYTES", limit), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            try:
+                backup.run(self.dir, self.config, TODAY, dry_run=False, min_bytes=100)
+                error = None
+            except backup.BackupError as exc:
+                error = exc
+        return send, notify, error
+
+    def test_size_below_warning_uploads_without_warning(self):
+        send, notify, error = self.run_with_size_limits(warn=10 ** 6, limit=10 ** 7)
+        self.assertIsNone(error)
+        send.assert_called_once()
+        notify.assert_not_called()
+
+    def test_size_above_warning_warns_and_still_uploads(self):
+        send, notify, error = self.run_with_size_limits(warn=10, limit=10 ** 7)
+        self.assertIsNone(error)
+        send.assert_called_once()
+        notify.assert_called_once()
+        self.assertIn("split", notify.call_args[0][1])
+
+    def test_failed_size_warning_does_not_fail_the_run(self):
+        send, notify, error = self.run_with_size_limits(
+            warn=10, limit=10 ** 7, send_message=backup.BackupError("telegram down"))
+        self.assertIsNone(error)
+        send.assert_called_once()
+
+    def test_size_above_limit_skips_upload_keeps_local_copy_and_fails(self):
+        send, notify, error = self.run_with_size_limits(warn=10, limit=20)
+        send.assert_not_called()
+        notify.assert_not_called()  # main() reports the failure once
+        self.assertIsNotNone(error)
+        self.assertIn("upload limit", str(error))
+        self.assertIn("split", str(error))
+        self.assertIn(gz(TODAY), self.files())
+        self.assertEqual(len(self.files()), 14 + 2 + 1)  # rotation still ran
+
     def test_dry_run_changes_nothing(self):
         before = self.files()
         with mock.patch.object(backup, "dump_database") as dump, \
