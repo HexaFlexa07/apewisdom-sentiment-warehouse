@@ -1,4 +1,5 @@
-"""Helpers shared by the collectors (ApeWisdom.py, leihe.py).
+"""Helpers shared by the collectors (ApeWisdom.py, leihe.py, marktdaten.py, aktien.py
+and the backfills).
 
 Logging, retry with backoff, the database connection and the Telegram
 notification. Every collector run is also logged to the sammel_lauf table

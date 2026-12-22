@@ -16,14 +16,19 @@ To be able to analyze these market dynamics over the long term, this project imp
 ## Architecture and Components
 - "ApeWisdom.py": The data collector script that fetches the JSON API data (all pages of the all-stocks list, 100 tickers per page) and saves it into MariaDB. It includes a Telegram Bot integration for automated daily status notifications (see "Data Collector Behavior" below).
 - "leihe.py": The daily borrow snapshot: availability and borrow fee from Interactive Brokers for the tickers collected that day (see [Borrow Snapshot](#borrow-snapshot)).
-- "sammel_common.py": Helpers shared by both collectors (retry with backoff, logging, database connection, Telegram message, run log).
+- "marktdaten.py": The nightly market data job: unadjusted day prices, splits and dividends from Massive, and share counts from SEC EDGAR filings for the collected tickers (see [Market Data](#market-data)).
+- "aktien.py": The nightly share count / market cap snapshot from Massive, in a rotation (see [Share Count Rotation](#share-count-rotation)).
+- "backfill_kurse.py" and "backfill_mcap.py": One-time, manual backfills of past prices and of a reconstructed past market cap (see [Backfills](#backfills-run-once-by-hand)).
+- "marktquellen.py": The Massive and SEC EDGAR clients shared by the market data scripts (one pacing rule for all Massive calls).
+- "sammel_common.py": Helpers shared by all collectors (retry with backoff, logging, database connection, Telegram message, run log).
 - "test_apewisdom.py": Unit tests for the collector's paging, retry, notification and insert logic (network and database are mocked).
 - "test_leihe.py": Unit tests for the borrow snapshot's file parsing, download fallback and insert logic (network and database are mocked).
+- "test_marktdaten.py", "test_aktien.py", "test_backfill.py": Unit tests for the market data jobs and backfills: trading-day mapping, ticker spelling, Massive pacing and paging, never-overwrite inserts, the rotation rules and the market cap reconstruction (network and database are mocked).
 - "api.py": A custom FastAPI backend providing endpoints to fetch the historical data of a ticker for a date range.
 - "start_api.sh": A helper script that starts the FastAPI backend (adjust the project path inside it to your setup).
 - "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
 - "test_backup.py": Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
-- "schema.sql": The database blueprint containing the relational table structure (tables `daten_sammlung`, `sammel_lauf` and `leihe_snapshot`, see [Database Tables](#database-tables)).
+- "schema.sql": The database blueprint containing the relational table structure (tables `daten_sammlung`, `sammel_lauf`, `leihe_snapshot` and the market data tables, see [Database Tables](#database-tables)).
 - "Grafana_Dashboard.json": The blueprint for the Grafana visualization layer.
 - "requirements.txt": A list of all Python dependencies required to run the project.
 
@@ -53,19 +58,25 @@ CREATE DATABASE apewisdom_database;
 ```bash
 mysql -u your_username -p apewisdom_database < schema.sql
 ```
-The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables `sammel_lauf` and `leihe_snapshot`.
+The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables that are missing (`sammel_lauf`, `leihe_snapshot`, and for the market data `kurs_taeglich`, `kapitalmassnahme`, `aktien_snapshot`, `edgar_aktien`, `ticker_cik` and `mcap_rekonstruiert`).
 
-Recommended: instead of `root`, use a dedicated database user with only the privileges the scripts need (the collector and `leihe.py` need `SELECT` and `INSERT` on all three tables, never `UPDATE` or `DELETE`; the FastAPI backend and Grafana only `SELECT`), for example:
+Recommended: instead of `root`, use a dedicated database user with only the privileges the scripts need (all collectors, the market data jobs and the backfills need only `SELECT` and `INSERT` on all tables, never `UPDATE` or `DELETE`; the FastAPI backend and Grafana only `SELECT`), for example:
 ```sql
 CREATE USER 'apewisdom'@'localhost' IDENTIFIED BY 'your_password';
--- covers daten_sammlung, sammel_lauf and leihe_snapshot
+-- covers every table, including the market data tables added later
 GRANT SELECT, INSERT ON apewisdom_database.* TO 'apewisdom'@'localhost';
 ```
 
 ### Database Tables
 - `daten_sammlung`: one row per ticker per day (primary key `Date`, `Ticker`) with rank, name, mentions, upvotes, and rank and mentions 24 hours earlier. Until the all-pages collector was introduced only the top 100 were stored; since then every ticker of the all-stocks list is. The historic top-100 view of any day is `WHERE Rang <= 100`. The first `apewisdom` entry in `sammel_lauf` marks the first day with all pages.
-- `sammel_lauf`: one row per run of a collector job (`apewisdom`, `leihe_1605`, `leihe_2145`), including failed and skipped runs: collection day, UTC start and end, status (`ok`, `teilweise`, `fehler`, `uebersprungen`), the API's `count` and `pages`, pages fetched (`seiten_ok`), rows written (`zeilen`), the source's own timestamp (`quelle_stand`, e.g. the IBKR file header) and a remark.
+- `sammel_lauf`: one row per run of a collector job (`apewisdom`, `leihe_1605`, `leihe_2145`, `kurse`, `edgar`, `aktien`, `backfill_kurse`, `backfill_mcap`), including failed and skipped runs: collection day (for `kurse` and `aktien` the US day, for `edgar` the EDGAR index day), UTC start and end, status (`ok`, `teilweise`, `fehler`, `uebersprungen`), the API's `count` and `pages`, pages fetched (`seiten_ok`), rows written (`zeilen`), the source's own timestamp (`quelle_stand`, e.g. the IBKR file header) and a remark.
 - `leihe_snapshot`: one row per ticker, day and slot (primary key `Date`, `Ticker`, `slot`) from the Interactive Brokers short-stock file: file time in New York time (`datei_stand_et`), whether IBKR lists the ticker (`in_datei`; 0 means not borrowable or not listed there), shares available (`verfuegbar`; IBKR caps the figure at `>10000000`, stored as 10000000 with `verfuegbar_mehr` = 1), borrow fee and rebate in % p.a. (`gebuehr_pct`, `rebate_pct`; `NA` is stored as NULL), the IBKR contract id and the UTC download time.
+- `kurs_taeglich`: unadjusted day prices (open, high, low, close, volume, VWAP, number of trades) per US trading day and ticker (primary key `Date`, `Ticker`, `quelle`), for the tickers collected that day plus SPY and IWM, in the ApeWisdom spelling (`BRK.B`). `quelle` is `massive` for the nightly job and `massive_backfill` for the backfill; `rekonstruiert` is 1 for rows fetched after the evening of the trading day (backfill, or a manual catch-up run). A backfilled row never replaces a live one: both can exist for the same day.
+- `kapitalmassnahme`: splits (`split_von` old shares become `split_zu` new ones, on the execution date `stichtag`) and cash dividends (`betrag` per share in `waehrung`, on the ex-date) of every ticker ever collected, with the same `quelle` / `rekonstruiert` marks. Several dividends of a ticker on the same ex-date in one currency are summed.
+- `aktien_snapshot`: what Massive's Ticker Overview reported on the fetch day (primary key `Date`, `Ticker`, `quelle`): shares outstanding of the share class (`aktien`), weighted shares (`aktien_gewichtet`), the vendor's market cap (for checks), the listing date (`gelistet_seit`) and the ticker type (`typ`, e.g. `CS` common stock, `ETF`). `Date` is the US date of the fetch, so it lines up with that evening's price. Empty values mean Massive had no share data (ETF, fund, unknown ticker). This is the vendor's view on that day, not a filing date.
+- `edgar_aktien`: share counts from SEC EDGAR XBRL filings (cover-page `dei:EntityCommonStockSharesOutstanding`, and the balance-sheet `us-gaap:CommonStockSharesOutstanding`) per CIK, filing (`accn`), concept and as-of date (`stichtag`), with the filing date `eingereicht`: strictly point-in-time, a value is known from the day after it was filed.
+- `ticker_cik`: ticker to SEC CIK, from SEC's company ticker list, for the collected tickers; a new row (from `gueltig_ab`) is added when a ticker first appears or its CIK changes.
+- `mcap_rekonstruiert`: the market cap of past days **computed** by `backfill_mcap.py`, not observed: point-in-time share count times unadjusted close, with the method (`methode`), the share source (`aktien_quelle`), the day the count became public (`aktien_bekannt_ab`) and whether its split basis was corrected (`split_korrigiert`). Only the backfill writes it, and it is never mixed with the live tables.
 
 ### 2. Environment Variables:
 Create a .env file in the project based on the following example to store your local passwords, token and ID:
@@ -76,6 +87,13 @@ TELEGRAM_BOT_TOKEN="your_telegram_bot_token"
 TELEGRAM_CHAT_ID="your_telegram_chat_id"
 ```
 `DB_USER` is optional and defaults to `root`; setting it to a dedicated least-privilege user (see step 1) is recommended.
+
+For the market data jobs add the Massive API key (a free Stocks Basic account at massive.com) and, optionally, the User-Agent sent to SEC EDGAR:
+```text
+MASSIVE_API_KEY="your_massive_api_key"
+SEC_USER_AGENT="your-project-name admin@example.org"
+```
+The key is only sent in the `Authorization` header and never logged. SEC requires every client to send a User-Agent with an e-mail-like contact; without `SEC_USER_AGENT` a generic one with the placeholder address `admin@example.org` is sent. The small file that coordinates the 5 calls per minute between the market data scripts lives in the system's temp directory.
 
 ### 3. Python Environment and Dependencies:
 Set up a virtual environment and install the required packages:
@@ -97,6 +115,12 @@ Add the borrow snapshot (see [Borrow Snapshot](#borrow-snapshot)) at 16:05, righ
 ```text
 5 16 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/leihe.py --slot 1605 >> /<your_project_path>/cron.log 2>&1
 45 21 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/leihe.py --slot 2145 >> /<your_project_path>/cron.log 2>&1
+```
+
+Add the market data jobs (see [Market Data](#market-data)) at 02:30 and 02:40 Berlin time, after Massive publishes the US day (20:15 New York time) and around the 03:00 backup:
+```text
+30 2 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/marktdaten.py >> /<your_project_path>/cron.log 2>&1
+40 2 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/aktien.py >> /<your_project_path>/cron.log 2>&1
 ```
 
 Optionally, add a later fallback run (here at 6PM). Since the script exits without fetching when the day's data is already stored, this run only collects data when the 4PM run failed; the 4PM data is never overwritten. Note that data collected by the fallback run is a 6PM snapshot:
@@ -130,6 +154,44 @@ What one run (`--slot 1605` or `--slot 2145`) does:
 If no tickers are stored for today yet and the day's collector run has not logged its outcome in `sammel_lauf`, the collector may still be retrying: the run then checks again every 2 minutes for up to 30 minutes. If the collection failed (or is still missing after that), it stores only the benchmarks (status `uebersprungen`); the collector reports its own failure.
 
 The fee is IBKR's indicative rate for its own customers; other brokers may charge differently.
+
+## Market Data
+Prices, corporate actions and share counts for the collected tickers come from Massive (formerly Polygon.io), Stocks Basic plan, and from SEC EDGAR. The free Massive plan allows automated use for your own personal research (no redistribution), 5 calls per minute, and serves 2 years of history. All Massive calls of all scripts share one pacing rule (at least 13 seconds apart, coordinated between processes through a lock file), so jobs running at the same time stay within the limit together.
+
+### Nightly prices: marktdaten.py (02:30)
+The trading day is taken from New York time: at 02:30 Berlin it is 20:30 (in the weeks of the daylight-saving offset 21:30) in New York, after Massive's day data is out (20:15 New York time), so the run gets the US day just ended; a run before 20:15 New York time gets the day before.
+1. `kurse`: Massive Grouped Daily of that day (all US tickers in one call, unadjusted with `adjusted=false`, OTC included) is filtered to the tickers stored in `daten_sammlung` for the same day (the 16:00 Berlin collection is 10:00 in New York that trading day) plus SPY and IWM, and stored in `kurs_taeglich`. Share classes are matched across spellings (`BRK.B`, `BRK-B`) and stored in the ApeWisdom spelling. Splits and dividends of the last 7 days (late announcements are caught; stored ones are skipped) for every ticker ever collected go into `kapitalmassnahme`. An empty Grouped Daily (weekend, holiday) is logged as `uebersprungen`, not as an error; on a weekday it is asked again after 5 and 10 minutes first. A day that is stored already is not fetched again.
+2. `edgar`: SEC's daily filing index of the previous days is read; for every collected ticker whose company (CIK, from SEC's ticker list in `ticker_cik`) filed a 10-Q, 10-K, 20-F or 40-F (or an amendment), the share counts of its XBRL companyfacts go into `edgar_aktien` with their filing date. The job writes one `sammel_lauf` row per EDGAR index day it handles (these rows mark the day as done) and none when no index day is due; a weekday whose index is not published yet is tried again on the next run (up to 3 days, then it counts as a holiday). Missed days of the last week are caught up.
+
+Telegram messages are sent only for a failed or partial job; the exit status is non-zero when a job failed. A missed day can be fetched by hand later (its rows are then marked `rekonstruiert` = 1):
+```bash
+python3 marktdaten.py --date 2026-12-18
+```
+
+### Share Count Rotation
+"aktien.py" (02:40) stores Massive's Ticker Overview (shares outstanding, the vendor's market cap, listing date, type) in `aktien_snapshot`. Massive answers one ticker per call at 5 calls per minute, so the tickers of the newest collection day are asked in a rotation. A ticker is asked **daily** when any of these holds (thresholds are constants at the top of `aktien.py`):
+- `DAILY_MCAP_LIMIT`: its last known market cap is below $10B;
+- `VOL_LIMIT` / `BIG_MOVE`: over the last `VOL_WINDOW` = 20 trading days in `kurs_taeglich` its annualized close-to-close volatility is above 60%, or one day moved by 10% or more (closes are corrected for splits; at least `VOL_MIN_RETURNS` = 5 day returns are needed for the volatility);
+- `NEW_LISTING_DAYS`: it was listed less than 365 days ago (the Ticker Overview's `list_date`; recent IPOs have too little price history for the volatility test);
+- no share count is stored for it yet (never asked, or Massive gave none although the ticker is a company share; ETFs, funds and tickers Massive does not know never get one and are asked at the slower pace).
+
+All other tickers are asked every `OTHER_INTERVAL_DAYS` = 3 days. Each night's queue starts with the never-asked tickers; every other due ticker follows by how overdue it is: days since its last fetch divided by its class interval (1 for daily tickers, 3 for the others), highest first, on a tie the daily ticker first. A calm large cap two intervals behind therefore outranks a daily ticker asked yesterday, and neither class starves the other. The run stops before 06:30 Berlin (`RUN_END`; a manual run at another time after at most 4 hours); tickers not reached carry over to the next night and move up as they grow more overdue. Because of Massive's limit of 5 calls per minute, on days with many tickers the daily class may only be refreshed every 2nd day. The run is logged as `aktien` in `sammel_lauf`; Telegram reports it only if it failed, a ticker failed, a never-asked ticker was not reached before the deadline, or a ticker not reached has gone unfetched for more than 2x its class interval (`STALE_FACTOR`: daily tickers more than 2 days, the others more than 6). Any other carry-over is normal: the run stays `ok` and its remark gives the carried-over count. A ticker without shares (ETF) is stored with empty values and is not an error.
+
+### Backfills (run once, by hand)
+Both are idempotent and resumable (stored keys are skipped, nothing is overwritten) and log one `sammel_lauf` entry per run. Run them after the market data tables exist, prices first:
+```bash
+source venv/bin/activate
+python3 backfill_kurse.py            # prices from 2025-11-11 to the day before the newest US day
+python3 backfill_mcap.py             # reconstructed market cap for every stored price day
+```
+- `backfill_kurse.py [--from YYYY-MM-DD] [--to YYYY-MM-DD]`: Grouped Daily for every weekday of the range, filtered like the nightly job (the tickers collected that day plus SPY and IWM), into `kurs_taeglich` with `quelle` = `massive_backfill` and `rekonstruiert` = 1. Tickers delisted later are included for the days they traded. Splits (from 400 days before the range, as the market cap reconstruction needs them) and dividends of the range go into `kapitalmassnahme`, marked the same way. At 5 calls per minute the ~280 trading days take about an hour; progress and the remaining time are printed. A day that already has backfilled rows is skipped without a call, so an interrupted run (Ctrl-C) simply continues when started again. **Massive's free plan reaches back 2 years: data from November 2025 drops out around November 2027, so run the backfill before then.**
+- `backfill_mcap.py [--from YYYY-MM-DD] [--to YYYY-MM-DD]`: first fetches the EDGAR share-count history (companyfacts) of every collected ticker's company into `edgar_aktien` (companies that already have facts are skipped), then computes the market cap of each stored price day into `mcap_rekonstruiert` only (method `runde2_edgar_v1`). **These values are computed, not observed.** The method follows the round-2 research method without its yfinance part:
+  - share count: the cover-page count, or for companies without one the balance-sheet count (share classes of one filing summed); a count is used from the day after its filing date (strictly point-in-time), the one with the latest as-of date wins, counts older than 400 days are not used, and the count is carried across the splits between its as-of date and the day;
+  - market cap = that count x the unadjusted close of the day; results below $1M are dropped as measurement errors;
+  - split basis: a count that lies more than 2x from the median of its 3 neighbours on each side and is brought within 1.5x by the factor of a split within 90 days is corrected and flagged (`split_korrigiert` = 1). The neighbours include later share counts (never prices), the one known departure from a strict point-in-time view; isolated outliers (more than 40% from both neighbours) are dropped;
+  - foreign filers: a company with any share count from a 20-F or 40-F (or an amendment) is skipped, because the basis of its count is unknown (for ADRs EDGAR counts ordinary shares, not the traded ADS). The rule is part of method `runde2_edgar_v1` and depends only on the EDGAR facts, so the result does not depend on when the script runs or on other tables. Skipped tickers are listed in the output and the run log.
+
+  Massive's Ticker Overview is not used for the past: asked for a past date it places SEC values by their period end instead of their filing date (look-ahead).
 
 ## Starting the FastAPI Backend
 To launch the API server so it can be accessed within your local network (for example by Grafana):
