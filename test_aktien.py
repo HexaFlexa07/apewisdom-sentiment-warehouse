@@ -105,7 +105,8 @@ class QueueTest(unittest.TestCase):
 
     def test_daily_class_is_due_every_day_but_not_twice(self):
         small = state(mcap=1e9)
-        self.assertEqual(aktien.plan_queue(["SM"], {"SM": small}, {}, DAY)[0], [("SM", 1)])
+        self.assertEqual(aktien.plan_queue(["SM"], {"SM": small}, {}, DAY)[0],
+                         [("SM", 1, False)])
         today = state(mcap=1e9, last=DAY)
         self.assertEqual(aktien.plan_queue(["SM"], {"SM": today}, {}, DAY)[0], [])
 
@@ -119,9 +120,34 @@ class QueueTest(unittest.TestCase):
         }
         tickers = ["OLDBIG", "SMALL1", "NEW2", "SMALL2", "BIGOK", "CALM", "NEW1"]
         queue, counts = aktien.plan_queue(tickers, states, {}, DAY)
-        self.assertEqual(queue, [("NEW2", 0), ("NEW1", 0), ("SMALL2", 1), ("SMALL1", 1),
-                                 ("OLDBIG", 2), ("BIGOK", 2)])
+        # never asked first, then by days overdue / class interval, ties daily first
+        self.assertEqual(queue, [("NEW2", 0, False), ("NEW1", 0, False), ("SMALL2", 1, True),
+                                 ("OLDBIG", 2, True), ("SMALL1", 1, False), ("BIGOK", 2, False)])
         self.assertEqual(counts, {0: 2, 1: 2, 2: 2})
+
+    def test_large_caps_are_not_starved_by_a_daily_class_above_capacity(self):
+        daily = [f"D{i}" for i in range(1100)]
+        large = [f"L{i}" for i in range(150)]
+        start = DAY - timedelta(days=1)
+        states = {t: state(mcap=1e9, last=start) for t in daily}
+        states.update({t: state(last=start) for t in large})
+        fetched = {t: [start] for t in daily + large}
+        capacity = 1050
+        for n in range(30):
+            day = DAY + timedelta(days=n)
+            queue, _ = aktien.plan_queue(daily + large, states, {}, day)
+            for ticker, _, _ in queue[:capacity]:
+                states[ticker]["last_fetch"] = day
+                fetched[ticker].append(day)
+            self.assertFalse([t for t, _, stale in queue[capacity:] if stale], day)
+
+        def max_gap(ticker):
+            days = fetched[ticker]
+            return max((b - a).days for a, b in zip(days, days[1:]))
+
+        limit = aktien.STALE_FACTOR
+        self.assertLessEqual(max(max_gap(t) for t in large), limit * aktien.OTHER_INTERVAL_DAYS)
+        self.assertLessEqual(max(max_gap(t) for t in daily), limit)
 
 
 class DeadlineTest(unittest.TestCase):
@@ -313,6 +339,32 @@ class AktienMainTest(unittest.TestCase):
         self.assertEqual(self.run_main(deadline_seconds=30), 0)
         self.assertEqual(set(self.stored(self.day)), {"SPCX", "GME"})
         self.assertEqual(self.db.runs[-1]["status"], "ok")
+        self.post.assert_not_called()
+
+    def test_ticker_unfetched_past_twice_its_interval_alerts(self):
+        self.assertEqual(self.run_main(), 0)
+        self.post.reset_mock()
+        # a week later nothing is reached: the daily SPCX (> 2 days) and the
+        # others (> 6 days) are all past the bound
+        self.day = DAY + timedelta(days=7)
+        self.db.collected[self.day] = list(self.db.collected[DAY])
+        self.assertEqual(self.run_main(deadline_seconds=5), 0)
+        run = self.db.runs[-1]
+        self.assertEqual(run["status"], "teilweise")
+        self.assertIn("4 länger als 2 Intervalle nicht abgerufen", run["bemerkung"])
+        (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
+        self.assertIn("unvollständig", text)
+
+    def test_carry_over_within_the_bound_is_normal(self):
+        self.assertEqual(self.run_main(), 0)
+        self.post.reset_mock()
+        # two days later only the daily SPCX is due and it is not reached
+        self.day = DAY + timedelta(days=2)
+        self.db.collected[self.day] = list(self.db.collected[DAY])
+        self.assertEqual(self.run_main(deadline_seconds=5), 0)
+        self.assertEqual(self.stored(self.day), {})
+        self.assertEqual(self.db.runs[-1]["status"], "ok")
+        self.assertIn("1 verschoben", self.db.runs[-1]["bemerkung"])
         self.post.assert_not_called()
 
     def test_nothing_due_is_skipped(self):

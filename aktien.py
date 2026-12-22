@@ -16,21 +16,26 @@ night. The tickers of the newest collection day (daten_sammlung) are asked
     know never get one and fall to the slower class),
 - otherwise every OTHER_INTERVAL_DAYS days (3).
 
-Each night's queue is ordered by priority: never asked, then the due daily
-class, then the rest; within a class the longest unasked come first, so on
-nights with more due tickers than calls the carry-over rotates fairly. All
-Massive calls go through the shared pacing (5/min across processes), and the
-run stops before RUN_END (06:30 Berlin; at most MAX_RUN_HOURS for a manual
-run); tickers not reached carry over to the next night. On days with many
-tickers the daily class may therefore only be refreshed every 2nd day. One row per ticker and day goes into
+Each night's queue starts with the never-asked tickers (collection rank
+order); every other due ticker follows by how overdue it is: days since its
+last fetch divided by its class interval (1 for the daily class,
+OTHER_INTERVAL_DAYS for the others), highest first, on a tie the daily class
+first. So a calm large cap two intervals behind outranks a daily ticker asked
+yesterday, and no class starves the other. All Massive calls go through the
+shared pacing (5/min across processes), and the run stops before RUN_END
+(06:30 Berlin; at most MAX_RUN_HOURS for a manual run); tickers not reached
+carry over to the next night. On days with many tickers the daily class may
+therefore only be refreshed every 2nd day. One row per ticker and day goes into
 aktien_snapshot (plain INSERT, never updated); Date is the US date of the
 fetch, matching that evening's kurs_taeglich row. A ticker without shares
 (ETF) is stored with empty values and is not an error.
 
 The run is logged to sammel_lauf (job 'aktien'). Telegram only when the run
-failed, or was partial: tickers failed, or a never-asked ticker was not
-reached before the deadline. Daily-class and other tickers carried over to
-the next night are normal (status ok, the count is in the remark).
+failed, or was partial: tickers failed, a never-asked ticker was not reached
+before the deadline, or a ticker not reached has gone unfetched for more than
+STALE_FACTOR (2) times its class interval (daily: more than 2 days, others:
+more than 6). Any other carry-over to the next night is normal (status ok,
+the count is in the remark).
 """
 
 import argparse
@@ -82,6 +87,7 @@ VOL_MIN_RETURNS = 5                 # fewer day returns: no volatility estimate
 TRADING_DAYS_PER_YEAR = 252
 NEW_LISTING_DAYS = 365              # listed less than 12 months ago: daily
 OTHER_INTERVAL_DAYS = 3             # all other tickers: every 3rd day
+STALE_FACTOR = 2                    # unreached and unfetched for more intervals than this: alert
 # ---- run-time bound ------------------------------------------------------
 RUN_END = dtime(6, 30)              # Berlin: the nightly run ends before this
 MAX_RUN_HOURS = 4                   # cap for a manual run started at another time
@@ -178,10 +184,13 @@ def daily_reasons(state, vol, day):
 def plan_queue(tickers, states, vols, day):
     """(queue, counts): the tickers due today in priority order.
 
-    Priority 0: never asked (collection rank order); 1: due daily class; 2: the
-    rest, due when last asked OTHER_INTERVAL_DAYS or more days ago. Within 1
-    and 2 the longest unasked come first. Tickers asked today are not due.
-    Returns [(ticker, priority)] and the number of due tickers per priority.
+    Priority 0: never asked (collection rank order), always first; 1: due
+    daily class; 2: the rest, due when last asked OTHER_INTERVAL_DAYS or more
+    days ago. Classes 1 and 2 are ordered together by days since the last
+    fetch / class interval, highest first, ties daily class first. Tickers
+    asked today are not due. Returns [(ticker, priority, stale)], stale when
+    unfetched for more than STALE_FACTOR class intervals, and the number of
+    due tickers per priority.
     """
     entries, seen = [], set()
     for rank, ticker in enumerate(tickers):
@@ -192,17 +201,22 @@ def plan_queue(tickers, states, vols, day):
         state = states.get(key, {})
         last = state.get("last_fetch")
         if last is None:
-            entries.append(((0, date.min, rank), ticker, 0))
+            entries.append(((0, 0, 0, rank), ticker, 0, False))
             continue
-        if last >= day:
+        days = (day - last).days
+        if days <= 0:
             continue
         if daily_reasons(state, vols.get(key), day):
-            entries.append(((1, last, rank), ticker, 1))
-        elif (day - last).days >= OTHER_INTERVAL_DAYS:
-            entries.append(((2, last, rank), ticker, 2))
+            prio, interval = 1, 1
+        elif days >= OTHER_INTERVAL_DAYS:
+            prio, interval = 2, OTHER_INTERVAL_DAYS
+        else:
+            continue
+        entries.append(((1, -days / interval, prio, rank), ticker, prio,
+                        days > STALE_FACTOR * interval))
     entries.sort(key=lambda e: e[0])
     counts = {p: sum(1 for e in entries if e[2] == p) for p in (0, 1, 2)}
-    return [(ticker, prio) for _, ticker, prio in entries], counts
+    return [entry[1:] for entry in entries], counts
 
 
 def run_deadline(start_utc):
@@ -315,7 +329,8 @@ def collect(day, run, sleep, clock, deadline_utc):
     pending, stored, failed, in_a_row = [], 0, [], 0
     done = {0: 0, 1: 0, 2: 0}
     stop = None
-    for ticker, prio in queue:
+    reached = set()
+    for ticker, prio, _ in queue:
         try:
             overview = client.ticker_overview(ticker)
         except DeadlineReached:
@@ -331,6 +346,7 @@ def collect(day, run, sleep, clock, deadline_utc):
             continue
         in_a_row = 0
         done[prio] += 1
+        reached.add(ticker)
         pending.append(snapshot_row(day, ticker, overview, utc_now()))
         if len(pending) >= FLUSH_EVERY:
             rows = pending
@@ -339,17 +355,21 @@ def collect(day, run, sleep, clock, deadline_utc):
             pending = []
 
     failed_set = set(failed)
-    left = {p: counts[p] - done[p] - sum(1 for t, q in queue if q == p and t in failed_set)
+    left = {p: counts[p] - done[p] - sum(1 for t, q, _ in queue if q == p and t in failed_set)
             for p in counts}
+    stale = [t for t, _, old in queue if old and t not in reached and t not in failed_set]
     notes = [f"{sum(done.values())} von {len(queue)} fälligen abgerufen "
              f"(neu {done[0]}/{counts[0]}, täglich {done[1]}/{counts[1]}, "
              f"übrige {done[2]}/{counts[2]})"]
     if stop:
         notes.append(f"Abbruch: {stop}; {sum(left.values())} verschoben auf die nächste Nacht "
                      f"(neu {left[0]}, täglich {left[1]}, übrige {left[2]})")
+    if stale:
+        notes.append(f"{len(stale)} länger als {STALE_FACTOR} Intervalle nicht abgerufen: "
+                     f"{', '.join(stale[:15])}")
     if failed:
         notes.append(f"{len(failed)} fehlgeschlagen: {', '.join(failed[:15])}")
-    partial = bool(failed) or left[0] > 0
+    partial = bool(failed) or left[0] > 0 or bool(stale)
     status = "teilweise" if partial else "ok"
     run.update(status=status, ende_utc=utc_now(), api_count=client.calls,
                bemerkung="; ".join(notes))
