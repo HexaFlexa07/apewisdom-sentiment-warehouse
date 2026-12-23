@@ -29,6 +29,10 @@ To be able to analyze these market dynamics over the long term, this project imp
 - "test_finra.py": Unit tests for the FINRA job and its backfill: trading calendar, settlement and publication dates, file parsing and symbol spelling, skipped and empty days, never-overwrite inserts and resuming (network and database are mocked).
 - "api.py": A custom FastAPI backend providing endpoints to fetch the historical data of a ticker for a date range.
 - "start_api.sh": A helper script that starts the FastAPI backend (adjust the project path inside it to your setup).
+- "cockpit.py", "cockpit_jobs.py", "cockpit_status.py", "cockpit_db.py", "cockpit_static/": The Pi-Cockpit, a small web app for the headless Pi: status overview, job buttons and a read-only database browser (see [Pi-Cockpit](#pi-cockpit)).
+- "cockpit.service": The systemd unit of the Pi-Cockpit.
+- "mac_app/": The Pi-Cockpit Mac app: switches Tailscale on, shows the Pi-Cockpit in its own window and switches Tailscale off again when it is closed (see [Mac App](#mac-app)).
+- "test_cockpit_db.py", "test_cockpit_jobs.py", "test_cockpit_status.py", "test_cockpit_app.py": Unit tests for the Pi-Cockpit's read-only query building and account check, the job allowlist and the refusal to start a running job, the status logic and the same-origin check for job starts (no database, network or real job needed).
 - "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
 - "test_backup.py": Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
 - "schema.sql": The database blueprint containing the relational table structure (tables `daten_sammlung`, `sammel_lauf`, `leihe_snapshot`, the market data tables and the FINRA tables, see [Database Tables](#database-tables)).
@@ -248,6 +252,71 @@ Example: `GET /ticker/AAPL/range?start=2026-01-01&end=2026-03-31`
 FastAPI automatically generates a live documentation and testing interface. You can access it in your browser at:
 http://<your_raspberry_pi_ip>:8000/docs
 
+
+## Pi-Cockpit
+The Pi-Cockpit is a small web app on the Pi, so that day-to-day checks need neither the Pi's IP address nor a terminal. It has three pages (German UI) and nothing else: no SQL input, no shell, no file browser and no log viewer.
+- **Status**: per collector job the latest run from `sammel_lauf` (status, collection day, start, duration, rows, remark), with partial (`teilweise`) and failed (`fehler`) runs highlighted, and a red "Lauf fehlt" when a run the crontab below should have started is missing. A scheduled run counts as missing once its grace period has passed without a `sammel_lauf` row of that job starting after the scheduled time (finra 02:20 + 90 min, kurse 02:30 + 60 min, aktien 02:40 until 07:00, apewisdom 16:00 and 18:00 + 45 min, leihe 16:05 and 21:45 + 60 min); a job that is running is never missing, and `edgar` has no fixed rhythm (it logs only when an index day is due), so it is shown but never reported missing. Below: all runs of the last 48 hours, the free disk space, the database size, CPU temperature, uptime and load, and the newest file in the backup folder (`BACKUP_DIR` or `~/backup`), red when last night's backup is missing (from 03:30) and marked when it nears Telegram's 50 MB upload limit.
+- **Jobs**: one button per scheduled job, each with its fixed arguments: ApeWisdom.py, leihe.py `--slot 1605`, leihe.py `--slot 2145`, finra.py, marktdaten.py, aktien.py and backup.py. There are no buttons for the backfills and a request carries nothing but the job's id. After a confirmation the job runs exactly like its cronjob (the venv's `python3`, or `/usr/bin/python3` for backup.py, the script's full path, the home directory as working directory and cron's environment) and its output appears in the app while it runs. A job that is already running, also one started by cron or from a terminal, is not started a second time (the process list is checked for the same script with the same arguments; the two leihe slots are separate jobs). The output of the last 50 runs started from the app is kept in `cockpit_laeufe/` in the project folder (not in `cron.log`).
+- **Database**: the tables with their row counts; any table page by page with sorting and a filter per column (text: contains; `=x` exact, `!=`, `>`, `>=`, `<`, `<=`, `a..b` range, `leer` / `!leer` for empty values) and a CSV export of the filtered view (text cells starting with `=`, `+`, `-` or `@` get a leading `'` so spreadsheets do not run them as formulas). A ticker page shows everything stored for one ticker: Reddit rank and mentions, prices, borrow fee and availability, FINRA short volume and short interest, share counts, splits and dividends and SEC EDGAR share counts, each with a link to the full, filterable table.
+
+**Read-only by design.** The browser reads the database with its own account that may only `SELECT`. Table and column names are taken only from the live schema (unknown ones are rejected), all values are query parameters, every session is set to `READ ONLY`, and the app refuses to work with an account whose grants allow more than `SELECT` (for example root). Create the account once (MariaDB):
+```sql
+CREATE USER 'cockpit'@'localhost' IDENTIFIED BY 'your_cockpit_password';
+GRANT SELECT ON apewisdom_database.* TO 'cockpit'@'localhost';
+```
+and add it to `.env`:
+```text
+RO_DB_USER="cockpit"
+RO_DB_PASSWORD="your_cockpit_password"
+```
+Optional: `RO_DB_HOST` and `RO_DB_PORT` (default `localhost`, 3306). The cockpit does not use `DB_USER` / `DB_PASSWORD`; without `RO_DB_USER` the status page shows the system values only and the database pages show an error.
+
+**Only on the tailnet.** The app listens on `127.0.0.1:8010` only; `tailscale serve` publishes it as HTTPS under the Pi's MagicDNS name to the devices of your tailnet (not to the internet, that would be `tailscale funnel`). Requests that start a job must come from the cockpit's own page (custom header and same origin). There is no login beyond that.
+
+### Deploying the Pi-Cockpit on the Pi
+The app needs no new packages (FastAPI, uvicorn, PyMySQL and python-dotenv are in `requirements.txt` already) and runs as its own service next to `api.py` (port 8000) and Grafana (port 3000), which stay as they are.
+1. Update the project folder (e.g. `git pull` in `~/projekt`) and create the read-only account and the `.env` entries above.
+2. Check `User`, `WorkingDirectory` and the paths in `cockpit.service` (the user must be the one whose crontab runs the jobs), then install and start the service:
+   ```bash
+   sudo cp cockpit.service /etc/systemd/system/cockpit.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now cockpit
+   systemctl status cockpit
+   curl -s http://127.0.0.1:8010/api/ping     # {"app":"pi-cockpit"}
+   ```
+   `KillMode=process` in the unit keeps a job started from the app running when the service restarts.
+3. In the Tailscale admin console, enable MagicDNS and HTTPS certificates (DNS page), once per tailnet.
+4. Publish the app to the tailnet (persists across reboots):
+   ```bash
+   sudo tailscale serve --bg 8010
+   tailscale serve status        # https://rasp.<your-tailnet>.ts.net/ -> http://127.0.0.1:8010
+   ```
+   The cockpit is then at `https://<pi-name>.<your-tailnet>.ts.net/` from every device of the tailnet (the first call can take a few seconds while the certificate is issued).
+
+After an update of the cockpit files: `sudo systemctl restart cockpit`. To remove it: `sudo tailscale serve --https=443 off`, `sudo systemctl disable --now cockpit`.
+
+Starting it by hand for a test: `venv/bin/python3 -m uvicorn cockpit:app --host 127.0.0.1 --port 8010`.
+
+### Mac App
+`mac_app/` builds "Pi-Cockpit.app", which opens the cockpit with one click from the Dock:
+1. On launch it switches Tailscale on with the Tailscale CLI (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, else `tailscale` from Homebrew; if the Tailscale app is not running, it is opened first). If Tailscale is not logged in, the window says so.
+2. It waits until the cockpit answers (up to 45 seconds) and shows it in its own window. If the Pi cannot be reached, the window says so and offers "Erneut versuchen". CSV exports are saved to the Downloads folder.
+3. Closing the window quits the app. On quit it switches Tailscale off again, **but only if the app switched it on**; if Tailscale was already on at launch (for example for SSH to the Pi), it stays on.
+
+The address defaults to the HTTPS name of the tailnet device called `rasp`, looked up in `tailscale status`, so no tailnet name has to be entered. Optional settings:
+```bash
+defaults write local.apewisdom.pi-cockpit PiHostName rasp                         # Tailscale machine name of the Pi
+defaults write local.apewisdom.pi-cockpit CockpitURL https://rasp.<tailnet>.ts.net/  # fixed address instead
+defaults write local.apewisdom.pi-cockpit TailscaleCLI /path/to/tailscale
+```
+
+Build and install (needs only the Command Line Tools, `xcode-select --install`; no Xcode):
+```bash
+sh mac_app/build.sh                                 # -> mac_app/build/Pi-Cockpit.app
+cp -R mac_app/build/Pi-Cockpit.app /Applications/
+open /Applications/Pi-Cockpit.app                   # then right-click the Dock icon: Options > Keep in Dock
+```
+The app is signed ad hoc for this Mac; built locally, it opens without a Gatekeeper warning. The build output is not part of the repository.
 
 ## Backup
 "backup.py" backs up the database once a night. It only needs the system python3 (standard library only) and the MariaDB client tools.

@@ -1,0 +1,24 @@
+# systemd unit of the Pi-Cockpit web app (cockpit.py), see the README's
+# "Pi-Cockpit" section. Adjust User and the paths to your setup, then:
+#   sudo cp cockpit.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cockpit
+[Unit]
+Description=Pi-Cockpit (web app for apewisdom-sentiment-warehouse)
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+# The user whose crontab runs the collectors: jobs started from the app run as
+# this user, like the cronjobs.
+User=erik
+WorkingDirectory=/home/erik/projekt
+# Only on 127.0.0.1: the tailnet reaches it through `tailscale serve`.
+ExecStart=/home/erik/projekt/venv/bin/python3 -m uvicorn cockpit:app --host 127.0.0.1 --port 8010
+Restart=on-failure
+RestartSec=5
+# A job started from the app (e.g. a backup) keeps running when the app is
+# restarted; only the app process itself is stopped.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

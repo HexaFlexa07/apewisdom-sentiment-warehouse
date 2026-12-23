@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Pi-Cockpit: output of jobs started from the app
+cockpit_laeufe/
