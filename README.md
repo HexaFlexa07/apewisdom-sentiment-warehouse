@@ -28,9 +28,9 @@ To be able to analyze these market dynamics over the long term, this project imp
 - "test_marktdaten.py", "test_aktien.py", "test_backfill.py": Unit tests for the market data jobs and backfills: trading-day mapping, ticker spelling, Massive pacing and paging, never-overwrite inserts, the rotation rules and the market cap reconstruction (network and database are mocked).
 - "test_finra.py": Unit tests for the FINRA job and its backfill: trading calendar, settlement and publication dates, file parsing and symbol spelling, skipped and empty days, never-overwrite inserts and resuming (network and database are mocked).
 - "api.py": A custom FastAPI backend providing endpoints to fetch the historical data of a ticker for a date range.
-- "start_api.sh": A helper script that starts the FastAPI backend (adjust the project path inside it to your setup).
+- "start_api.sh": A helper script that starts the FastAPI backend from the project folder the script is in, with the `venv` in that folder.
 - "cockpit.py", "cockpit_jobs.py", "cockpit_status.py", "cockpit_db.py", "cockpit_static/": The Pi-Cockpit, a small web app for the headless Pi: status overview, job buttons and a read-only database browser (see [Pi-Cockpit](#pi-cockpit)).
-- "cockpit.service": The systemd unit of the Pi-Cockpit.
+- "cockpit@.service": The systemd template unit of the Pi-Cockpit (the instance name is the user that runs the jobs).
 - "mac_app/": The Pi-Cockpit Mac app: switches Tailscale on, shows the Pi-Cockpit in its own window and switches Tailscale off again when it is closed (see [Mac App](#mac-app)).
 - "test_cockpit_db.py", "test_cockpit_jobs.py", "test_cockpit_status.py", "test_cockpit_app.py": Unit tests for the Pi-Cockpit's read-only query building and account check, the job allowlist and the refusal to start a running job, the status logic and the same-origin check for job starts (no database, network or real job needed).
 - "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
@@ -276,12 +276,12 @@ Optional: `RO_DB_HOST` and `RO_DB_PORT` (default `localhost`, 3306). The cockpit
 ### Deploying the Pi-Cockpit on the Pi
 The app needs no new packages (FastAPI, uvicorn, PyMySQL and python-dotenv are in `requirements.txt` already) and runs as its own service next to `api.py` (port 8000) and Grafana (port 3000), which stay as they are.
 1. Update the project folder (e.g. `git pull` in `~/projekt`) and create the read-only account and the `.env` entries above.
-2. Check `User`, `WorkingDirectory` and the paths in `cockpit.service` (the user must be the one whose crontab runs the jobs), then install and start the service:
+2. Install and start the service. `cockpit@.service` is a template: the part after `@` is the user whose crontab runs the jobs (the app and the jobs it starts run as this user), and the project is expected in that user's `~/projekt` (if it lives elsewhere, adjust `WorkingDirectory` and `ExecStart` in the copied file). Replace `<user>` with that user name (`whoami` as that user prints it):
    ```bash
-   sudo cp cockpit.service /etc/systemd/system/cockpit.service
+   sudo cp cockpit@.service /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl enable --now cockpit
-   systemctl status cockpit
+   sudo systemctl enable --now cockpit@<user>
+   systemctl status cockpit@<user>
    curl -s http://127.0.0.1:8010/api/ping     # {"app":"pi-cockpit"}
    ```
    `KillMode=process` in the unit keeps a job started from the app running when the service restarts.
@@ -289,24 +289,25 @@ The app needs no new packages (FastAPI, uvicorn, PyMySQL and python-dotenv are i
 4. Publish the app to the tailnet (persists across reboots):
    ```bash
    sudo tailscale serve --bg 8010
-   tailscale serve status        # https://rasp.<your-tailnet>.ts.net/ -> http://127.0.0.1:8010
+   tailscale serve status        # https://<pi-name>.<your-tailnet>.ts.net/ -> http://127.0.0.1:8010
    ```
    The cockpit is then at `https://<pi-name>.<your-tailnet>.ts.net/` from every device of the tailnet (the first call can take a few seconds while the certificate is issued).
 
-After an update of the cockpit files: `sudo systemctl restart cockpit`. To remove it: `sudo tailscale serve --https=443 off`, `sudo systemctl disable --now cockpit`.
+After an update of the cockpit files: `sudo systemctl restart cockpit@<user>`. To remove it: `sudo tailscale serve --https=443 off`, `sudo systemctl disable --now cockpit@<user>`.
 
 Starting it by hand for a test: `venv/bin/python3 -m uvicorn cockpit:app --host 127.0.0.1 --port 8010`.
 
 ### Mac App
 `mac_app/` builds "Pi-Cockpit.app", which opens the cockpit with one click from the Dock:
 1. On launch it switches Tailscale on with the Tailscale CLI (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, else `tailscale` from Homebrew; if the Tailscale app is not running, it is opened first). If Tailscale is not logged in, the window says so.
-2. It waits until the cockpit answers (up to 45 seconds) and shows it in its own window. If the Pi cannot be reached, the window says so and offers "Erneut versuchen". CSV exports are saved to the Downloads folder.
+2. It waits until the cockpit answers (up to 45 seconds) and shows it in its own window. If the Pi cannot be reached, the window says so and offers "Erneut versuchen" and "Pi-Adresse ändern …". CSV exports are saved to the Downloads folder.
 3. Closing the window quits the app. On quit it switches Tailscale off again, **but only if the app switched it on**; if Tailscale was already on at launch (for example for SSH to the Pi), it stays on.
 
-The address defaults to the HTTPS name of the tailnet device called `rasp`, looked up in `tailscale status`, so no tailnet name has to be entered. Optional settings:
+At the first launch the app asks once for the Pi's machine name in Tailscale (as the Tailscale app shows it) and stores it; later launches start right away. The cockpit's address is then the HTTPS name of that tailnet device, looked up in `tailscale status`, so no tailnet name has to be entered. A full address (`https://…`) can be given instead. To change it later use "Pi-Adresse ändern …" in the app menu, or set it in a terminal:
 ```bash
-defaults write local.apewisdom.pi-cockpit PiHostName rasp                         # Tailscale machine name of the Pi
-defaults write local.apewisdom.pi-cockpit CockpitURL https://rasp.<tailnet>.ts.net/  # fixed address instead
+defaults write local.apewisdom.pi-cockpit PiHostName <pi-name>                           # Tailscale machine name of the Pi
+defaults write local.apewisdom.pi-cockpit CockpitURL https://<pi-name>.<tailnet>.ts.net/  # or a fixed address instead
+defaults delete local.apewisdom.pi-cockpit                                               # forget it: asked again at the next launch
 ```
 
 Build and install (needs only the Command Line Tools, `xcode-select --install`; no Xcode):

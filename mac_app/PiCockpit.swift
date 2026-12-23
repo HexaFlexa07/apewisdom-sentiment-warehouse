@@ -6,10 +6,11 @@
 // switched it on: if Tailscale was on already, it stays on (SSH to the Pi and
 // other things may use it).
 //
-// Settings (optional), e.g. `defaults write local.apewisdom.pi-cockpit CockpitURL https://...`:
-//   CockpitURL    URL of the web app. Default: https://<the Pi's MagicDNS name>/,
-//                 looked up in `tailscale status --json` by the machine name.
-//   PiHostName    Tailscale machine name of the Pi. Default: rasp.
+// Where the Pi is: asked once at the first launch (and via "Pi-Adresse
+// ändern …"), stored in the app's defaults (local.apewisdom.pi-cockpit):
+//   PiHostName    Tailscale machine name of the Pi; the web app is then
+//                 https://<its MagicDNS name>/, looked up in `tailscale status --json`.
+//   CockpitURL    or a fixed URL of the web app instead (wins over PiHostName).
 //
 // The Tailscale CLI is the one inside /Applications/Tailscale.app, else
 // `tailscale` from Homebrew.
@@ -19,7 +20,6 @@
 import Cocoa
 import WebKit
 
-let defaultPiHost = "rasp"
 let tailscaleAppPath = "/Applications/Tailscale.app"
 let cliCandidates = [
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
@@ -181,8 +181,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func connect() {
         if connecting { return }
+        if !hasAddress() && !askForAddress(firstLaunch: true) {
+            NSApp.terminate(nil)
+            return
+        }
         connecting = true
-        let piHost = settings.string(forKey: "PiHostName") ?? defaultPiHost
+        let piHost = settings.string(forKey: "PiHostName") ?? ""
         work.async { [self] in
             defer { DispatchQueue.main.async { self.connecting = false } }
             guard let ts = tailscale ?? Tailscale() else {
@@ -231,8 +235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             let configured = settings.string(forKey: "CockpitURL").flatMap { URL(string: $0) }
             guard let url = configured ?? cockpitURL(status: ts.status(), piHost: piHost) else {
                 showMessage("Adresse des Pi unbekannt",
-                            "Kein Gerät „\(piHost)“ im Tailnet gefunden. Die Adresse lässt sich setzen mit: "
-                            + "defaults write local.apewisdom.pi-cockpit CockpitURL https://…/")
+                            "Kein Gerät „\(piHost)“ im Tailnet gefunden. Stimmt der Name des Pi in Tailscale?",
+                            changeAddress: true)
                 return
             }
             cockpit = url
@@ -240,10 +244,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             if waitFor(seconds: 45, { ping(url) ? true : nil }) == nil {
                 showMessage("Der Pi ist nicht erreichbar",
                             "Unter \(url.absoluteString) antwortet das Pi-Cockpit nicht. Läuft der Pi? "
-                            + "Auf dem Pi prüfen: systemctl status cockpit und tailscale serve status.")
+                            + "Auf dem Pi prüfen: systemctl status 'cockpit@*' und tailscale serve status.",
+                            changeAddress: true)
                 return
             }
             DispatchQueue.main.async { self.webView.load(URLRequest(url: url)) }
+        }
+    }
+
+    // MARK: Address of the Pi
+
+    func hasAddress() -> Bool {
+        !(settings.string(forKey: "CockpitURL") ?? "").isEmpty
+            || !(settings.string(forKey: "PiHostName") ?? "").isEmpty
+    }
+
+    /// Asks for the Pi's Tailscale machine name (or a full address) and stores
+    /// it in the app's defaults. Returns false when cancelled.
+    func askForAddress(firstLaunch: Bool) -> Bool {
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = "Name des Pi in Tailscale"
+        field.stringValue = settings.string(forKey: "CockpitURL") ?? settings.string(forKey: "PiHostName") ?? ""
+        var hint = ""
+        while true {
+            let panel = NSAlert()
+            panel.messageText = firstLaunch ? "Welcher Pi?" : "Pi-Adresse ändern"
+            panel.informativeText = "Der Name des Pi in Tailscale (wie in der Tailscale-App angezeigt) oder "
+                + "die volle Adresse des Pi-Cockpits (https://…). Wird nur einmal gefragt." + hint
+            panel.accessoryView = field
+            panel.addButton(withTitle: "Speichern")
+            panel.addButton(withTitle: firstLaunch ? "Beenden" : "Abbrechen")
+            panel.window.initialFirstResponder = field
+            guard panel.runModal() == .alertFirstButtonReturn else { return false }
+            let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let stored = storeAddress(text) {
+                log("Pi address set: \(stored)")
+                return true
+            }
+            hint = "\n\n„\(text)“ ist kein gültiger Name und keine Adresse."
+        }
+    }
+
+    /// Stores a machine name as PiHostName, or a URL / full DNS name as CockpitURL.
+    func storeAddress(_ text: String) -> String? {
+        let lowered = text.lowercased()
+        var url: URL?
+        if lowered.hasPrefix("https://") || lowered.hasPrefix("http://") {
+            url = URL(string: text.hasSuffix("/") ? text : text + "/")
+        } else if text.contains(".") {
+            url = URL(string: "https://\(text)/")
+        } else if !text.isEmpty, text.range(of: "^[A-Za-z0-9-]+$", options: .regularExpression) != nil {
+            settings.set(text, forKey: "PiHostName")
+            settings.removeObject(forKey: "CockpitURL")
+            return text
+        }
+        guard let found = url, let host = found.host, !host.isEmpty else { return nil }
+        settings.set(found.absoluteString, forKey: "CockpitURL")
+        settings.removeObject(forKey: "PiHostName")
+        return found.absoluteString
+    }
+
+    @objc func changeAddress(_ sender: Any?) {
+        if askForAddress(firstLaunch: false) {
+            cockpit = nil
+            connect()
         }
     }
 
@@ -275,11 +339,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // MARK: Messages in the window
 
-    func showMessage(_ title: String, _ detail: String?, spinner: Bool = false) {
+    func showMessage(_ title: String, _ detail: String?, spinner: Bool = false, changeAddress: Bool = false) {
         log(title + (detail.map { ": " + $0 } ?? ""))
         let detailHTML = detail.map { "<p>\(htmlEscape($0))</p>" } ?? ""
+        let change = changeAddress
+            ? "<button onclick=\"webkit.messageHandlers.cockpit.postMessage('address')\">Pi-Adresse ändern …</button>"
+            : ""
         let actions = spinner ? "<div class=spin></div>" : """
             <p><button onclick="webkit.messageHandlers.cockpit.postMessage('retry')">Erneut versuchen</button>
+            \(change)
             <button onclick="webkit.messageHandlers.cockpit.postMessage('quit')">Beenden</button></p>
             """
         let html = """
@@ -304,6 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard message.frameInfo.isMainFrame, scheme == nil || scheme == "about" else { return }
         switch message.body as? String {
         case "retry": connect()
+        case "address": changeAddress(nil)
         case "quit": NSApp.terminate(nil)
         default: break
         }
@@ -426,6 +495,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
+        let address = NSMenuItem(title: "Pi-Adresse ändern …", action: #selector(changeAddress(_:)),
+                                 keyEquivalent: "")
+        address.target = self
+        appMenu.addItem(address)
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Pi-Cockpit beenden", action: #selector(NSApplication.terminate(_:)),
                         keyEquivalent: "q")
         appItem.submenu = appMenu

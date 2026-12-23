@@ -17,13 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cockpit_jobs as jobs  # noqa: E402
 
-PROJECT = Path("/home/erik/projekt")
+PROJECT = Path("/home/<user>/projekt")
 
 
 def paths(run_dir):
     return jobs.Paths(project_dir=PROJECT, venv_python=PROJECT / "venv/bin/python3",
                       system_python=Path("/usr/bin/python3"), run_dir=Path(run_dir),
-                      work_dir=Path("/home/erik"))
+                      work_dir=Path("/home/<user>"))
 
 
 class FakeProcess:
@@ -58,17 +58,17 @@ class AllowlistTest(unittest.TestCase):
     def test_commands_match_the_crontab(self):
         p = paths("/tmp/x")
         self.assertEqual(jobs.command(jobs.get_job("apewisdom"), p),
-                         ["/home/erik/projekt/venv/bin/python3", "/home/erik/projekt/ApeWisdom.py"])
+                         ["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/ApeWisdom.py"])
         self.assertEqual(jobs.command(jobs.get_job("leihe_2145"), p),
-                         ["/home/erik/projekt/venv/bin/python3", "/home/erik/projekt/leihe.py",
+                         ["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/leihe.py",
                           "--slot", "2145"])
         self.assertEqual(jobs.command(jobs.get_job("backup"), p),
-                         ["/usr/bin/python3", "/home/erik/projekt/backup.py"])
+                         ["/usr/bin/python3", "/home/<user>/projekt/backup.py"])
 
     def test_cron_environment_drops_the_apps_settings(self):
-        env = jobs.cron_environment({"HOME": "/home/erik", "USER": "erik", "PATH": "/opt/x:/usr/bin",
+        env = jobs.cron_environment({"HOME": "/home/<user>", "USER": "<user>", "PATH": "/opt/x:/usr/bin",
                                      "RO_DB_PASSWORD": "secret", "LANG": "de_DE.UTF-8"})
-        self.assertEqual(env, {"HOME": "/home/erik", "LOGNAME": "erik", "PATH": "/usr/bin:/bin",
+        self.assertEqual(env, {"HOME": "/home/<user>", "LOGNAME": "<user>", "PATH": "/usr/bin:/bin",
                                "SHELL": "/bin/sh", "PYTHONUNBUFFERED": "1",
                                "LANG": "de_DE.UTF-8"})
 
@@ -76,7 +76,7 @@ class AllowlistTest(unittest.TestCase):
 class MatchTest(unittest.TestCase):
     def test_cron_app_and_terminal_starts_are_recognised(self):
         apewisdom = jobs.get_job("apewisdom")
-        for argv in (["/home/erik/projekt/venv/bin/python3", "/home/erik/projekt/ApeWisdom.py"],
+        for argv in (["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/ApeWisdom.py"],
                      ["python3", "ApeWisdom.py"],
                      ["/usr/bin/python3", "-u", "./ApeWisdom.py"],
                      ["/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/"
@@ -86,7 +86,7 @@ class MatchTest(unittest.TestCase):
 
     def test_other_processes_do_not_count(self):
         apewisdom = jobs.get_job("apewisdom")
-        for argv in (["/bin/sh", "-c", "/home/erik/projekt/venv/bin/python3 ApeWisdom.py >> cron.log"],
+        for argv in (["/bin/sh", "-c", "/home/<user>/projekt/venv/bin/python3 ApeWisdom.py >> cron.log"],
                      ["nano", "ApeWisdom.py"],
                      ["tail", "-f", "cron.log"],
                      ["python3", "leihe.py", "--slot", "1605"],
@@ -96,7 +96,7 @@ class MatchTest(unittest.TestCase):
 
     def test_leihe_slots_are_separate_jobs(self):
         slot_1605, slot_2145 = jobs.get_job("leihe_1605"), jobs.get_job("leihe_2145")
-        argv = ["/home/erik/projekt/venv/bin/python3", "/home/erik/projekt/leihe.py", "--slot", "1605"]
+        argv = ["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/leihe.py", "--slot", "1605"]
         self.assertTrue(jobs.matches(slot_1605, argv))
         self.assertFalse(jobs.matches(slot_2145, argv))
         self.assertTrue(jobs.matches(slot_2145, ["python3", "leihe.py", "--slot=2145"]))
@@ -124,9 +124,9 @@ class RunnerTest(unittest.TestCase):
     def test_start_runs_the_job_like_cron(self):
         meta = self.runner.start("leihe_1605")
         args, kwargs = self.popen.call_args
-        self.assertEqual(args[0], ["/home/erik/projekt/venv/bin/python3",
-                                   "/home/erik/projekt/leihe.py", "--slot", "1605"])
-        self.assertEqual(kwargs["cwd"], "/home/erik")
+        self.assertEqual(args[0], ["/home/<user>/projekt/venv/bin/python3",
+                                   "/home/<user>/projekt/leihe.py", "--slot", "1605"])
+        self.assertEqual(kwargs["cwd"], "/home/<user>")
         self.assertEqual(kwargs["env"], {"PATH": "/usr/bin:/bin"})
         self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
@@ -136,15 +136,15 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(jobs.RUN_ID_RE.match(meta["id"]))
 
     def test_job_started_by_cron_is_not_started_again(self):
-        self.processes = [(555, ["/home/erik/projekt/venv/bin/python3",
-                                 "/home/erik/projekt/ApeWisdom.py"])]
+        self.processes = [(555, ["/home/<user>/projekt/venv/bin/python3",
+                                 "/home/<user>/projekt/ApeWisdom.py"])]
         with self.assertRaises(jobs.AlreadyRunning) as ctx:
             self.runner.start("apewisdom")
         self.assertIn("555", str(ctx.exception))
         self.popen.assert_not_called()
 
     def test_other_slot_may_run_meanwhile(self):
-        self.processes = [(556, ["python3", "/home/erik/projekt/leihe.py", "--slot", "2145"])]
+        self.processes = [(556, ["python3", "/home/<user>/projekt/leihe.py", "--slot", "2145"])]
         self.runner.start("leihe_1605")
         self.popen.assert_called_once()
 

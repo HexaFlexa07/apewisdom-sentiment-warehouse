@@ -1,4 +1,4 @@
-"""Pi-Cockpit: a small web app for the headless Raspberry Pi.
+"""Pi-Cockpit: a small web app for the headless Pi of this project.
 
 Three functions, nothing else:
   * Status: the collectors' latest runs (sammel_lauf), missing runs, disk,
@@ -9,7 +9,7 @@ Three functions, nothing else:
     export CSV.
 There is no SQL input, no shell, no file browser and no log viewer.
 
-It runs as its own service next to api.py (see cockpit.service and the
+It runs as its own service next to api.py (see cockpit@.service and the
 README), listens on 127.0.0.1 only and is published to the tailnet with
 `tailscale serve`. The database is read with a separate SELECT-only account
 (RO_DB_USER / RO_DB_PASSWORD in .env, see cockpit_db.py).

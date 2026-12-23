@@ -27,16 +27,16 @@ class SameOriginTest(unittest.TestCase):
     def test_own_page_may_start(self):
         self.check(x_cockpit="1", host="127.0.0.1:8010")
         self.check(x_cockpit="1", host="127.0.0.1:8010", origin="http://127.0.0.1:8010")
-        self.check(x_cockpit="1", host="127.0.0.1:8010", x_forwarded_host="rasp.example.ts.net",
-                   origin="https://rasp.example.ts.net")
+        self.check(x_cockpit="1", host="127.0.0.1:8010", x_forwarded_host="<pi-name>.example.ts.net",
+                   origin="https://<pi-name>.example.ts.net")
 
     def test_foreign_requests_are_refused(self):
         cases = [
             {"host": "127.0.0.1:8010"},  # e.g. a plain form post from another site
             {"x_cockpit": "0", "host": "127.0.0.1:8010"},
-            {"x_cockpit": "1", "host": "rasp.example.ts.net", "origin": "https://evil.example"},
-            {"x_cockpit": "1", "host": "127.0.0.1:8010", "x_forwarded_host": "rasp.example.ts.net",
-             "origin": "https://rasp.example.ts.net.evil.example"},
+            {"x_cockpit": "1", "host": "<pi-name>.example.ts.net", "origin": "https://evil.example"},
+            {"x_cockpit": "1", "host": "127.0.0.1:8010", "x_forwarded_host": "<pi-name>.example.ts.net",
+             "origin": "https://<pi-name>.example.ts.net.evil.example"},
         ]
         for headers in cases:
             with self.subTest(headers=headers), self.assertRaises(HTTPException) as ctx:
