@@ -32,17 +32,18 @@ async function api(path, options) {
   try {
     response = await fetch(path, options);
   } catch (err) {
-    throw new ApiError("Der Pi antwortet nicht (Netzwerk/Tailscale prüfen).", 0);
+    throw new ApiError("The Pi does not answer (check the network/Tailscale).", 0);
   }
   let data = null;
   try { data = await response.json(); } catch (err) { /* not JSON */ }
   if (!response.ok) {
-    throw new ApiError((data && data.fehler) || `Fehler ${response.status}`, response.status);
+    throw new ApiError((data && data.error) || `Error ${response.status}`, response.status);
   }
   return data;
 }
 
-const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 6 });
+const LOCALE = "en-GB";
+const nf = new Intl.NumberFormat(LOCALE, { maximumFractionDigits: 6 });
 function fmtNumber(value) {
   if (value === null || value === undefined || value === "") return "";
   const n = Number(value);
@@ -54,32 +55,30 @@ function fmtBytes(bytes) {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let n = bytes, i = 0;
   while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-  return `${n.toLocaleString("de-DE", { maximumFractionDigits: i ? 1 : 0 })} ${units[i]}`;
+  return `${n.toLocaleString(LOCALE, { maximumFractionDigits: i ? 1 : 0 })} ${units[i]}`;
 }
 function fmtTime(iso, withDate = true) {
   if (!iso) return "–";
   const d = new Date(iso);
   const opts = { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" };
   if (withDate) Object.assign(opts, { day: "2-digit", month: "2-digit" });
-  return d.toLocaleString("de-DE", opts);
+  return d.toLocaleString(LOCALE, opts);
 }
 function fmtDuration(seconds) {
   if (seconds === null || seconds === undefined) return "–";
   seconds = Math.round(seconds);
   const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600),
         m = Math.floor(seconds % 3600 / 60), s = seconds % 60;
-  if (d) return `${d} T ${h} Std`;
-  if (h) return `${h} Std ${m} Min`;
-  if (m) return `${m} Min ${s} s`;
+  if (d) return `${d} d ${h} h`;
+  if (h) return `${h} h ${m} min`;
+  if (m) return `${m} min ${s} s`;
   return `${s} s`;
 }
 function fmtDate(iso) {
   if (!iso) return "–";
-  const [y, m, d] = iso.split("-");
-  return `${d}.${m}.${y}`;
+  return iso.slice(0, 10);
 }
-const STUFE_TEXT = { ok: "ok", info: "info", warn: "Warnung", error: "Fehler" };
-function badge(text, stufe) { return el("span", { class: `badge ${stufe || "info"}` }, text); }
+function badge(text, level) { return el("span", { class: `badge ${level || "info"}` }, text); }
 
 function errorBox(err) {
   return el("div", { class: "error-box" }, err.message || String(err));
@@ -110,7 +109,7 @@ function route() {
   const [first, second] = parts;
   if (!first) return showStatus(token);
   if (first === "jobs") return showJobs(token);
-  if (first === "lauf" && second) return showRun(token, second);
+  if (first === "run" && second) return showRun(token, second);
   if (first === "db" && second) return showTable(token, second, params);
   if (first === "db") return showTables(token);
   if (first === "ticker" && second) return showTicker(token, second);
@@ -127,7 +126,7 @@ function current(token) { return token === viewToken; }
 
 async function showStatus(token) {
   setNav("status");
-  if (!view.firstChild || !view.dataset.status) render(el("p", { class: "muted" }, "Lade Status …"));
+  if (!view.firstChild || !view.dataset.status) render(el("p", { class: "muted" }, "Loading status …"));
   let data;
   try {
     data = await api("/api/status");
@@ -145,67 +144,67 @@ async function showStatus(token) {
 
 function statusView(data) {
   const sys = data.system;
-  const disk = sys.speicher;
+  const disk = sys.disk;
   const tiles = el("div", { class: "grid" },
-    el("div", { class: `card ${sys.temperatur_stufe}` },
-      el("h3", {}, "CPU-Temperatur"),
-      el("div", { class: "big" }, sys.temperatur === null ? "–" : `${sys.temperatur.toFixed(1)} °C`)),
-    el("div", { class: `card ${sys.speicher_stufe}` },
-      el("h3", {}, "Speicherplatz"),
-      el("div", { class: "big" }, disk ? `${fmtBytes(disk.frei)} frei` : "–"),
+    el("div", { class: `card ${sys.temperature_level}` },
+      el("h3", {}, "CPU temperature"),
+      el("div", { class: "big" }, sys.temperature === null ? "–" : `${sys.temperature.toFixed(1)} °C`)),
+    el("div", { class: `card ${sys.disk_level}` },
+      el("h3", {}, "Disk space"),
+      el("div", { class: "big" }, disk ? `${fmtBytes(disk.free)} free` : "–"),
       disk && el("p", { class: "muted" },
-        `${Math.round(disk.anteil * 100)} % von ${fmtBytes(disk.gesamt)} belegt`)),
+        `${Math.round(disk.fraction * 100)} % of ${fmtBytes(disk.total)} used`)),
     el("div", { class: "card info" },
-      el("h3", {}, "Datenbank"),
-      el("div", { class: "big" }, fmtBytes(data.db_groesse)),
-      el("p", { class: "muted" }, "Daten und Indizes")),
+      el("h3", {}, "Database"),
+      el("div", { class: "big" }, fmtBytes(data.db_size)),
+      el("p", { class: "muted" }, "Data and indexes")),
     el("div", { class: "card info" },
-      el("h3", {}, "Laufzeit"),
-      el("div", { class: "big" }, fmtDuration(sys.laufzeit_s)),
-      sys.last && el("p", { class: "muted" }, `Last ${sys.last.map(fmtNumber).join(" · ")}`)),
+      el("h3", {}, "Uptime"),
+      el("div", { class: "big" }, fmtDuration(sys.uptime_s)),
+      sys.load && el("p", { class: "muted" }, `Load ${sys.load.map(fmtNumber).join(" · ")}`)),
     backupCard(data.backup));
 
   const out = [el("h1", {}, "Status"), tiles];
-  if (data.db_fehler) out.push(el("div", { class: "error-box" }, data.db_fehler));
+  if (data.db_error) out.push(el("div", { class: "error-box" }, data.db_error));
   if (data.jobs) {
     out.push(el("h2", {}, "Jobs"), el("div", { class: "grid" }, data.jobs.map(jobCard)));
-    out.push(el("h2", {}, "Läufe der letzten 48 Stunden"), runsTable(data.laeufe));
+    out.push(el("h2", {}, "Runs of the last 48 hours"), runsTable(data.runs));
   }
-  out.push(el("p", { class: "muted" }, `Stand ${fmtTime(sys.zeit)} · aktualisiert sich alle 30 s`));
+  out.push(el("p", { class: "muted" }, `As of ${fmtTime(sys.time)} · refreshes every 30 s`));
   return out;
 }
 
 function backupCard(b) {
-  return el("div", { class: `card ${b.stufe}` },
-    el("h3", {}, "Letztes Backup", b.laeuft ? badge("läuft", "info") : null),
-    el("div", { class: "big" }, b.datum ? fmtDate(b.datum) : "keins"),
-    b.groesse !== null && el("p", { class: "muted" }, `${fmtBytes(b.groesse)} · ${b.datei}`),
-    b.hinweis && el("p", { class: "hint" }, b.hinweis),
-    el("p", {}, el("a", { href: "#/jobs" }, "Backup starten …")));
+  return el("div", { class: `card ${b.level}` },
+    el("h3", {}, "Latest backup", b.running ? badge("running", "info") : null),
+    el("div", { class: "big" }, b.date ? fmtDate(b.date) : "none"),
+    b.size !== null && el("p", { class: "muted" }, `${fmtBytes(b.size)} · ${b.file}`),
+    b.hint && el("p", { class: "hint" }, b.hint),
+    el("p", {}, el("a", { href: "#/jobs" }, "Start a backup …")));
 }
 
 function jobCard(card) {
-  const last = card.letzter;
-  return el("div", { class: `card ${card.stufe}` },
+  const last = card.latest;
+  return el("div", { class: `card ${card.level}` },
     el("h3", {}, card.label,
-       card.laeuft ? badge("läuft", "info") : last ? badge(last.status_text, last.stufe) : badge("nie gelaufen", "info")),
+       card.running ? badge("running", "info") : last ? badge(last.status_text, last.level) : badge("never run", "info")),
     last ? [
-      el("p", {}, `${fmtTime(last.start)} · ${last.zeilen === null ? "–" : fmtNumber(last.zeilen)} Zeilen`
-        + (last.seiten ? ` · Seiten ${last.seiten}` : "")),
-      el("p", { class: "muted" }, `Tag ${fmtDate(last.datum)} · Dauer ${fmtDuration(last.dauer_s)}`),
-      last.bemerkung && el("p", { class: "muted" }, last.bemerkung),
-    ] : el("p", { class: "muted" }, "Noch kein Lauf in sammel_lauf."),
-    card.hinweis && el("p", { class: "hint" }, card.hinweis));
+      el("p", {}, `${fmtTime(last.start)} · ${last.rows_written === null ? "–" : fmtNumber(last.rows_written)} rows`
+        + (last.pages ? ` · pages ${last.pages}` : "")),
+      el("p", { class: "muted" }, `Day ${fmtDate(last.collection_date)} · duration ${fmtDuration(last.duration_s)}`),
+      last.remark && el("p", { class: "muted" }, last.remark),
+    ] : el("p", { class: "muted" }, "No run in collector_run yet."),
+    card.hint && el("p", { class: "hint" }, card.hint));
 }
 
 function runsTable(runs) {
-  if (!runs.length) return el("p", { class: "muted" }, "Keine Läufe in den letzten 48 Stunden.");
-  const rows = runs.map((r) => el("tr", { class: r.stufe === "error" || r.stufe === "warn" ? r.stufe : null },
-    el("td", {}, fmtTime(r.start)), el("td", {}, r.job), el("td", {}, fmtDate(r.datum)),
-    el("td", {}, badge(r.status_text, r.stufe)), el("td", { class: "num" }, fmtNumber(r.zeilen)),
-    el("td", { class: "num" }, fmtDuration(r.dauer_s)), el("td", { class: "wrap" }, r.bemerkung || "")));
+  if (!runs.length) return el("p", { class: "muted" }, "No runs in the last 48 hours.");
+  const rows = runs.map((r) => el("tr", { class: r.level === "error" || r.level === "warn" ? r.level : null },
+    el("td", {}, fmtTime(r.start)), el("td", {}, r.job), el("td", {}, fmtDate(r.collection_date)),
+    el("td", {}, badge(r.status_text, r.level)), el("td", { class: "num" }, fmtNumber(r.rows_written)),
+    el("td", { class: "num" }, fmtDuration(r.duration_s)), el("td", { class: "wrap" }, r.remark || "")));
   return el("div", { class: "tablewrap" }, el("table", {},
-    el("thead", {}, el("tr", {}, ["Start", "Job", "Tag", "Status", "Zeilen", "Dauer", "Bemerkung"].map((h) => el("th", {}, h)))),
+    el("thead", {}, el("tr", {}, ["Start", "Job", "Day", "Status", "Rows", "Duration", "Remark"].map((h) => el("th", {}, h)))),
     el("tbody", {}, rows)));
 }
 
@@ -225,46 +224,46 @@ async function showJobs(token) {
   const cards = data.jobs.map((job) => {
     const running = job.pids.length > 0;
     return el("div", { class: `card ${running ? "info" : "ok"}` },
-      el("h3", {}, job.label, running ? badge("läuft", "info") : null),
-      el("p", {}, job.beschreibung),
-      el("p", { class: "muted mono" }, job.skript),
+      el("h3", {}, job.label, running ? badge("running", "info") : null),
+      el("p", {}, job.description),
+      el("p", { class: "muted mono" }, job.script),
       el("div", { class: "row" },
-        el("span", { class: "muted" }, `Cron: ${job.zeitplan}`),
+        el("span", { class: "muted" }, `Cron: ${job.schedule}`),
         el("button", { class: "primary", disabled: running, onclick: () => confirmStart(job) },
-           running ? `läuft (PID ${job.pids.join(", ")})` : "Starten")));
+           running ? `running (PID ${job.pids.join(", ")})` : "Start")));
   });
-  const runs = data.laeufe.map((r) => el("tr", {},
-    el("td", {}, fmtTime(r.start)), el("td", {}, el("a", { href: `#/lauf/${encodeURIComponent(r.id)}` }, r.label)),
+  const runs = data.runs.map((r) => el("tr", {},
+    el("td", {}, fmtTime(r.start)), el("td", {}, el("a", { href: `#/run/${encodeURIComponent(r.id)}` }, r.label)),
     el("td", {}, runBadge(r))));
   render(
     el("h1", {}, "Jobs"),
-    el("p", { class: "muted" }, "Startet ein Skript genau wie der Cronjob. Ein Job, der schon läuft (auch von Cron gestartet), wird nicht ein zweites Mal gestartet."),
+    el("p", { class: "muted" }, "Starts a script exactly like its cronjob. A job that is already running (also one started by cron) is not started a second time."),
     el("div", { class: "grid jobs" }, cards),
-    el("h2", {}, "Hier gestartete Läufe"),
+    el("h2", {}, "Runs started here"),
     runs.length ? el("div", { class: "tablewrap" }, el("table", {},
-      el("thead", {}, el("tr", {}, el("th", {}, "Start"), el("th", {}, "Job"), el("th", {}, "Ergebnis"))),
-      el("tbody", {}, runs))) : el("p", { class: "muted" }, "Noch keine."));
+      el("thead", {}, el("tr", {}, el("th", {}, "Start"), el("th", {}, "Job"), el("th", {}, "Result"))),
+      el("tbody", {}, runs))) : el("p", { class: "muted" }, "None yet."));
   timer = setTimeout(() => { if (current(token)) showJobs(token); }, 10000);
 }
 
 function runBadge(r) {
-  if (r.zustand === "laeuft") return badge("läuft", "info");
-  if (r.zustand === "unbekannt") return badge("beendet, Exitcode unbekannt", "warn");
-  return r.exitcode === 0 ? badge("Exitcode 0", "ok") : badge(`Exitcode ${r.exitcode}`, "error");
+  if (r.state === "running") return badge("running", "info");
+  if (r.state === "unknown") return badge("ended, exit code unknown", "warn");
+  return r.exitcode === 0 ? badge("exit code 0", "ok") : badge(`exit code ${r.exitcode}`, "error");
 }
 
 function confirmStart(job) {
   const dialog = document.getElementById("confirm");
-  document.getElementById("confirm-title").textContent = `${job.label} starten?`;
+  document.getElementById("confirm-title").textContent = `Start ${job.label}?`;
   document.getElementById("confirm-text").textContent =
-    `${job.skript} wird jetzt auf dem Pi ausgeführt, wie um ${job.zeitplan.replace("täglich ", "")} durch Cron.`;
+    `${job.script} now runs on the Pi, as cron runs it at ${job.schedule.replace("daily ", "")}.`;
   dialog.returnValue = "";
   dialog.onclose = async () => {
     if (dialog.returnValue !== "ok") return;
     try {
       const run = await api(`/api/jobs/${encodeURIComponent(job.id)}/start`,
                             { method: "POST", headers: { "X-Cockpit": "1" } });
-      location.hash = `#/lauf/${encodeURIComponent(run.id)}`;
+      location.hash = `#/run/${encodeURIComponent(run.id)}`;
     } catch (err) {
       alert(err.message);
       route();
@@ -276,8 +275,8 @@ function confirmStart(job) {
 
 async function showRun(token, runId) {
   setNav("jobs");
-  const state = el("span", {}, badge("lädt …", "info"));
-  const title = el("h1", {}, "Lauf");
+  const state = el("span", {}, badge("loading …", "info"));
+  const title = el("h1", {}, "Run");
   const meta = el("p", { class: "muted" });
   const output = el("pre", { class: "output" });
   render(el("p", {}, el("a", { href: "#/jobs" }, "← Jobs")), title, el("div", { class: "toolbar" }, state, meta), output);
@@ -293,15 +292,15 @@ async function showRun(token, runId) {
     }
     if (!current(token)) return;
     title.textContent = data.label;
-    meta.textContent = `gestartet ${fmtTime(data.start)}` + (data.ende ? ` · beendet ${fmtTime(data.ende)}` : "");
+    meta.textContent = `started ${fmtTime(data.start)}` + (data.end ? ` · ended ${fmtTime(data.end)}` : "");
     const atBottom = output.scrollTop + output.clientHeight >= output.scrollHeight - 30;
-    if (data.ausgabe) output.append(document.createTextNode(data.ausgabe));
+    if (data.output) output.append(document.createTextNode(data.output));
     if (atBottom) output.scrollTop = output.scrollHeight;
     offset = data.offset;
     state.replaceChildren(runBadge(data));
-    if (data.mehr) timer = setTimeout(poll, 50);
-    else if (data.zustand === "laeuft") timer = setTimeout(poll, 1000);
-    else if (!output.textContent) output.textContent = "(keine Ausgabe)";
+    if (data.more) timer = setTimeout(poll, 50);
+    else if (data.state === "running") timer = setTimeout(poll, 1000);
+    else if (!output.textContent) output.textContent = "(no output)";
   };
   poll();
 }
@@ -310,22 +309,22 @@ async function showRun(token, runId) {
 
 async function showTables(token) {
   setNav("db");
-  render(el("h1", {}, "Datenbank"), el("p", { class: "muted" }, "Zähle Zeilen …"));
+  render(el("h1", {}, "Database"), el("p", { class: "muted" }, "Counting rows …"));
   let data;
   try {
     data = await api("/api/tables");
   } catch (err) {
-    if (current(token)) render(el("h1", {}, "Datenbank"), errorBox(err));
+    if (current(token)) render(el("h1", {}, "Database"), errorBox(err));
     return;
   }
   if (!current(token)) return;
-  const rows = data.tabellen.map((t) => el("tr", {},
+  const rows = data.tables.map((t) => el("tr", {},
     el("td", {}, el("a", { href: `#/db/${encodeURIComponent(t.name)}` }, t.name)),
-    el("td", { class: "num" }, fmtNumber(t.zeilen)), el("td", { class: "num" }, t.spalten)));
-  render(el("h1", {}, "Datenbank"),
-    el("p", { class: "muted" }, "Nur lesen: Tabellen ansehen, filtern, als CSV exportieren."),
+    el("td", { class: "num" }, fmtNumber(t.rows)), el("td", { class: "num" }, t.columns)));
+  render(el("h1", {}, "Database"),
+    el("p", { class: "muted" }, "Read only: view tables, filter them, export them as CSV."),
     el("div", { class: "tablewrap" }, el("table", {},
-      el("thead", {}, el("tr", {}, el("th", {}, "Tabelle"), el("th", {}, "Zeilen"), el("th", {}, "Spalten"))),
+      el("thead", {}, el("tr", {}, el("th", {}, "Table"), el("th", {}, "Rows"), el("th", {}, "Columns"))),
       el("tbody", {}, rows))));
 }
 
@@ -336,7 +335,7 @@ function tableHash(name, params) {
 
 async function showTable(token, name, params) {
   setNav("db");
-  const loading = el("p", { class: "muted" }, "Lade …");
+  const loading = el("p", { class: "muted" }, "Loading …");
   if (!view.dataset.table || view.dataset.table !== name) render(el("h1", {}, name), loading);
   let data;
   try {
@@ -344,8 +343,8 @@ async function showTable(token, name, params) {
   } catch (err) {
     if (!current(token)) return;
     const back = new URLSearchParams();
-    render(el("p", {}, el("a", { href: "#/db" }, "← Tabellen")), el("h1", {}, name), errorBox(err),
-      el("p", {}, el("a", { href: tableHash(name, back) }, "Filter zurücksetzen")));
+    render(el("p", {}, el("a", { href: "#/db" }, "← Tables")), el("h1", {}, name), errorBox(err),
+      el("p", {}, el("a", { href: tableHash(name, back) }, "Reset filters")));
     delete view.dataset.table;
     return;
   }
@@ -368,49 +367,49 @@ async function showTable(token, name, params) {
     next.set("sort", col); next.set("dir", dir); next.delete("page");
     location.hash = tableHash(name, next);
   };
-  const header = el("tr", {}, data.spalten.map((c) => el("th", { title: `${c.typ}${c.pk ? " · Primärschlüssel" : ""}` },
+  const header = el("tr", {}, data.columns.map((c) => el("th", { title: `${c.type}${c.pk ? " · primary key" : ""}` },
     el("button", { onclick: () => sortBy(c.name) }, c.name + (data.sort === c.name ? (data.dir === "asc" ? " ▲" : " ▼") : "")))));
-  const filters = el("tr", { class: "filters" }, data.spalten.map((c) => {
-    const input = el("input", { type: "search", placeholder: c.art === "text" ? "enthält …" : "=, >, a..b",
+  const filters = el("tr", { class: "filters" }, data.columns.map((c) => {
+    const input = el("input", { type: "search", placeholder: c.kind === "text" ? "contains …" : "=, >, a..b",
       value: params.get(`f.${c.name}`) || "", "aria-label": `Filter ${c.name}`,
       onkeydown: (e) => { if (e.key === "Enter") apply(); } });
     inputs[c.name] = input;
     return el("th", {}, input);
   }));
-  const kinds = data.spalten.map((c) => c.art);
-  const body = data.zeilen.map((row) => el("tr", {}, row.map((v, i) => cell(v, kinds[i]))));
+  const kinds = data.columns.map((c) => c.kind);
+  const body = data.rows.map((row) => el("tr", {}, row.map((v, i) => cell(v, kinds[i]))));
 
-  const pages = Math.max(1, Math.ceil(data.gesamt / data.groesse));
+  const pages = Math.max(1, Math.ceil(data.total / data.size));
   const goPage = (p) => { const next = new URLSearchParams(params); next.set("page", p); location.hash = tableHash(name, next); };
   const csvParams = new URLSearchParams(params); csvParams.delete("page"); csvParams.delete("size");
-  const sizeSelect = el("select", { "aria-label": "Zeilen pro Seite", onchange: (e) => {
+  const sizeSelect = el("select", { "aria-label": "Rows per page", onchange: (e) => {
       const next = new URLSearchParams(params); next.set("size", e.target.value); next.delete("page");
       location.hash = tableHash(name, next); } },
-    [25, 50, 100, 250, 500].map((n) => el("option", { value: n, selected: n === data.groesse }, `${n} je Seite`)));
+    [25, 50, 100, 250, 500].map((n) => el("option", { value: n, selected: n === data.size }, `${n} per page`)));
 
   render(
-    el("p", {}, el("a", { href: "#/db" }, "← Tabellen")),
+    el("p", {}, el("a", { href: "#/db" }, "← Tables")),
     el("h1", {}, name),
     el("div", { class: "toolbar" },
-      el("button", { class: "primary", onclick: apply }, "Filtern"),
-      el("button", { onclick: () => { location.hash = tableHash(name, new URLSearchParams()); } }, "Zurücksetzen"),
-      el("span", { class: "muted" }, `${fmtNumber(data.gesamt)} Zeilen`),
+      el("button", { class: "primary", onclick: apply }, "Filter"),
+      el("button", { onclick: () => { location.hash = tableHash(name, new URLSearchParams()); } }, "Reset"),
+      el("span", { class: "muted" }, `${fmtNumber(data.total)} rows`),
       el("span", { class: "spacer" }),
-      el("a", { href: `/api/tables/${encodeURIComponent(name)}/csv?${csvParams.toString()}`, download: true }, "CSV exportieren")),
-    el("div", { class: "note" }, "Filter: Text = enthält · =x genau · != ungleich · >, >=, <, <= · a..b Bereich · leer / !leer. Enter oder „Filtern“ wendet an."),
+      el("a", { href: `/api/tables/${encodeURIComponent(name)}/csv?${csvParams.toString()}`, download: true }, "Export CSV")),
+    el("div", { class: "note" }, "Filter: text = contains · =x exact · != not equal · >, >=, <, <= · a..b range · empty / !empty. Enter or “Filter” applies it."),
     el("div", { class: "tablewrap" }, el("table", {}, el("thead", {}, header, filters), el("tbody", {}, body))),
     el("div", { class: "toolbar" },
-      el("button", { disabled: data.seite <= 1, onclick: () => goPage(1) }, "«"),
-      el("button", { disabled: data.seite <= 1, onclick: () => goPage(data.seite - 1) }, "‹ Zurück"),
-      el("span", {}, `Seite ${data.seite} von ${pages}`),
-      el("button", { disabled: data.seite >= pages, onclick: () => goPage(data.seite + 1) }, "Weiter ›"),
-      el("button", { disabled: data.seite >= pages, onclick: () => goPage(pages) }, "»"),
+      el("button", { disabled: data.page <= 1, onclick: () => goPage(1) }, "«"),
+      el("button", { disabled: data.page <= 1, onclick: () => goPage(data.page - 1) }, "‹ Back"),
+      el("span", {}, `Page ${data.page} of ${pages}`),
+      el("button", { disabled: data.page >= pages, onclick: () => goPage(data.page + 1) }, "Next ›"),
+      el("button", { disabled: data.page >= pages, onclick: () => goPage(pages) }, "»"),
       el("span", { class: "spacer" }), sizeSelect));
 }
 
 function cell(value, kind) {
   if (value === null) return el("td", { class: "null" }, "∅");
-  if (kind === "zahl") return el("td", { class: "num", title: String(value) }, fmtNumber(value));
+  if (kind === "number") return el("td", { class: "num", title: String(value) }, fmtNumber(value));
   return el("td", { class: String(value).length > 40 ? "wrap" : null }, value);
 }
 
@@ -418,7 +417,7 @@ function cell(value, kind) {
 
 function tickerForm(value) {
   const list = el("datalist", { id: "ticker-list" });
-  const input = el("input", { type: "search", placeholder: "Ticker, z. B. GME", value: value || "",
+  const input = el("input", { type: "search", placeholder: "Ticker, e.g. GME", value: value || "",
     list: "ticker-list", autocapitalize: "characters", autocomplete: "off", "aria-label": "Ticker" });
   let pending = null;
   input.addEventListener("input", () => {
@@ -428,7 +427,7 @@ function tickerForm(value) {
     pending = setTimeout(async () => {
       try {
         const data = await api(`/api/tickers?q=${encodeURIComponent(q)}`);
-        list.replaceChildren(...data.treffer.map((t) => el("option", { value: t })));
+        list.replaceChildren(...data.matches.map((t) => el("option", { value: t })));
       } catch (err) { /* suggestions are optional */ }
     }, 200);
   });
@@ -437,7 +436,7 @@ function tickerForm(value) {
     const t = input.value.trim().toUpperCase();
     if (t) location.hash = `#/ticker/${encodeURIComponent(t)}`;
   };
-  return el("form", { class: "toolbar", onsubmit: go }, input, list, el("button", { class: "primary" }, "Anzeigen"));
+  return el("form", { class: "toolbar", onsubmit: go }, input, list, el("button", { class: "primary" }, "Show"));
 }
 
 async function showTickerSearch(token) {
@@ -448,18 +447,18 @@ async function showTickerSearch(token) {
   try {
     const data = await api("/api/tickers");
     if (!current(token)) return;
-    view.append(el("h2", {}, "Top 30 des letzten Tages"),
+    view.append(el("h2", {}, "Top 30 of the latest day"),
       el("div", { class: "chips" }, data.top.map((t) =>
-        el("a", { href: `#/ticker/${encodeURIComponent(t.ticker)}`, title: t.name || "" }, `${t.rang}. ${t.ticker}`))));
+        el("a", { href: `#/ticker/${encodeURIComponent(t.ticker)}`, title: t.name || "" }, `${t.rank}. ${t.ticker}`))));
   } catch (err) {
     if (current(token)) view.append(errorBox(err));
   }
 }
 
 function firstRow(section) {
-  if (!section || !section.zeilen.length) return null;
+  if (!section || !section.rows.length) return null;
   const row = {};
-  section.spalten.forEach((c, i) => { row[c] = section.zeilen[0][i]; });
+  section.columns.forEach((c, i) => { row[c] = section.rows[0][i]; });
   return row;
 }
 
@@ -469,7 +468,7 @@ function summaryTile(title, value, sub) {
 
 async function showTicker(token, symbol) {
   setNav("ticker");
-  render(el("h1", {}, symbol.toUpperCase()), tickerForm(symbol), el("p", { class: "muted" }, "Lade …"));
+  render(el("h1", {}, symbol.toUpperCase()), tickerForm(symbol), el("p", { class: "muted" }, "Loading …"));
   let data;
   try {
     data = await api(`/api/ticker/${encodeURIComponent(symbol)}`);
@@ -478,32 +477,32 @@ async function showTicker(token, symbol) {
     return;
   }
   if (!current(token)) return;
-  const by = Object.fromEntries(data.abschnitte.map((s) => [s.key, s]));
-  const reddit = firstRow(by.reddit), kurs = firstRow(by.kurse), leihe = firstRow(by.leihe),
-        sv = firstRow(by.short_volumen), si = firstRow(by.short_interest);
+  const by = Object.fromEntries(data.sections.map((s) => [s.key, s]));
+  const reddit = firstRow(by.reddit), price = firstRow(by.prices), borrow = firstRow(by.borrow),
+        sv = firstRow(by.short_volume), si = firstRow(by.short_interest);
   const tiles = [];
-  if (reddit) tiles.push(summaryTile("Rang", `#${reddit.Rang}`, `${fmtNumber(reddit.Mentions)} Mentions · ${fmtDate(reddit.Date)}`));
-  if (kurs) tiles.push(summaryTile("Schlusskurs", fmtNumber(kurs.close_), fmtDate(kurs.Date)));
-  if (leihe) tiles.push(summaryTile("Leihgebühr", leihe.gebuehr_pct === null ? "–" : `${fmtNumber(leihe.gebuehr_pct)} %`,
-    `${leihe.verfuegbar === null ? "–" : fmtNumber(leihe.verfuegbar) + (leihe.verfuegbar_mehr ? "+" : "")} verfügbar · ${fmtDate(leihe.Date)} ${leihe.slot}`));
-  if (sv && Number(sv.gesamt_volumen) > 0) tiles.push(summaryTile("Short-Volumen",
-    `${fmtNumber((Number(sv.short_volumen) / Number(sv.gesamt_volumen) * 100).toFixed(1))} %`, `des FINRA-Volumens · ${fmtDate(sv.Date)}`));
-  if (si) tiles.push(summaryTile("Short Interest", fmtNumber(si.short_interest),
-    `Days to cover ${fmtNumber(si.days_to_cover)} · Stichtag ${fmtDate(si.stichtag)}`));
+  if (reddit) tiles.push(summaryTile("Rank", `#${reddit.Rank}`, `${fmtNumber(reddit.Mentions)} mentions · ${fmtDate(reddit.Date)}`));
+  if (price) tiles.push(summaryTile("Close", fmtNumber(price.close_), fmtDate(price.Date)));
+  if (borrow) tiles.push(summaryTile("Borrow fee", borrow.fee_pct === null ? "–" : `${fmtNumber(borrow.fee_pct)} %`,
+    `${borrow.available === null ? "–" : fmtNumber(borrow.available) + (borrow.available_capped ? "+" : "")} available · ${fmtDate(borrow.Date)} ${borrow.slot}`));
+  if (sv && Number(sv.total_volume) > 0) tiles.push(summaryTile("Short volume",
+    `${fmtNumber((Number(sv.short_volume) / Number(sv.total_volume) * 100).toFixed(1))} %`, `of the FINRA volume · ${fmtDate(sv.Date)}`));
+  if (si) tiles.push(summaryTile("Short interest", fmtNumber(si.short_interest),
+    `Days to cover ${fmtNumber(si.days_to_cover)} · settlement ${fmtDate(si.settlement_date)}`));
 
   const out = [el("h1", {}, data.ticker), tickerForm(data.ticker)];
-  const filled = data.abschnitte.filter((s) => s.gesamt > 0);
-  if (!filled.length) out.push(el("p", { class: "note" }, `Keine Daten zu ${data.ticker}.`));
+  const filled = data.sections.filter((s) => s.total > 0);
+  if (!filled.length) out.push(el("p", { class: "note" }, `No data for ${data.ticker}.`));
   if (tiles.length) out.push(el("div", { class: "summary" }, tiles));
   for (const s of filled) {
     const filter = new URLSearchParams(Object.entries(s.filter || {}).map(([k, v]) => [`f.${k}`, v]));
     if (!s.filter) filter.set("f.Ticker", `=${data.ticker}`);
-    out.push(el("h2", {}, s.titel),
+    out.push(el("h2", {}, s.title),
       el("div", { class: "tablewrap" }, el("table", {},
-        el("thead", {}, el("tr", {}, s.spalten.map((c) => el("th", {}, c)))),
-        el("tbody", {}, s.zeilen.map((row) => el("tr", {}, row.map((v, i) => cell(v, s.arten[i]))))))),
-      el("p", { class: "muted" }, `${Math.min(s.zeilen.length, s.gesamt)} von ${fmtNumber(s.gesamt)} Zeilen · `,
-        el("a", { href: tableHash(s.tabelle, filter) }, "alle in der Tabelle ansehen / als CSV")));
+        el("thead", {}, el("tr", {}, s.columns.map((c) => el("th", {}, c)))),
+        el("tbody", {}, s.rows.map((row) => el("tr", {}, row.map((v, i) => cell(v, s.kinds[i]))))))),
+      el("p", { class: "muted" }, `${Math.min(s.rows.length, s.total)} of ${fmtNumber(s.total)} rows · `,
+        el("a", { href: tableHash(s.table, filter) }, "view all in the table / as CSV")));
   }
   render(...out);
 }

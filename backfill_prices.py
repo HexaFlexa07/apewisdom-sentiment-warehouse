@@ -3,11 +3,11 @@
 For every weekday from --from (default 2025-11-11, the first collection day)
 to --to (default: the day before the newest US day available), Massive
 Grouped Daily (adjusted=false, include_otc=true) is fetched and filtered like
-the nightly job: the tickers stored in daten_sammlung for that day plus SPY
-and IWM. Rows go into kurs_taeglich with quelle 'massive_backfill' and
-rekonstruiert = 1, next to (never instead of) live 'massive' rows. Splits and
+the nightly job: the tickers stored in apewisdom_daily for that day plus SPY
+and IWM. Rows go into price_daily with source 'massive_backfill' and
+reconstructed = 1, next to (never instead of) live 'massive' rows. Splits and
 dividends of the whole range for every ticker ever collected go into
-kapitalmassnahme, marked the same way; splits from SPLIT_LOOKBACK_DAYS before
+corporate_action, marked the same way; splits from SPLIT_LOOKBACK_DAYS before
 --from on, as backfill_mcap.py needs them for older share counts.
 
 Massive's free plan reaches back 2 years: data from November 2025 drops out
@@ -18,8 +18,8 @@ Idempotent and resumable: a day that already has 'massive_backfill' rows is
 skipped without a call, and a stored key is never written again. Interrupt it
 (Ctrl-C) and start it again at any time.
 
-    python3 backfill_kurse.py
-    python3 backfill_kurse.py --from 2025-11-11 --to 2026-12-21
+    python3 backfill_prices.py
+    python3 backfill_prices.py --from 2025-11-11 --to 2026-12-21
 """
 
 import argparse
@@ -31,24 +31,7 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 
-from marktquellen import (
-    ALL_TICKERS_SQL,
-    DAY_TICKERS_SQL,
-    KURS_DAY_STORED_SQL,
-    KURS_INSERT_SQL,
-    MASSNAHME_INSERT_SQL,
-    MassiveClient,
-    corporate_action_rows,
-    daterange,
-    fetch_column,
-    insert_new,
-    is_weekday,
-    parse_day,
-    price_rows,
-    us_market_day,
-    wanted_tickers,
-)
-from sammel_common import (
+from collector_common import (
     DB_RETRY_DELAYS,
     close_quietly,
     connect_db,
@@ -62,9 +45,26 @@ from sammel_common import (
     short_reason,
     utc_now,
 )
+from market_sources import (
+    ALL_TICKERS_SQL,
+    DAY_TICKERS_SQL,
+    PRICE_DAY_STORED_SQL,
+    PRICE_INSERT_SQL,
+    CORPORATE_ACTION_INSERT_SQL,
+    MassiveClient,
+    corporate_action_rows,
+    daterange,
+    fetch_column,
+    insert_new,
+    is_weekday,
+    parse_day,
+    price_rows,
+    us_market_day,
+    wanted_tickers,
+)
 
-JOB = "backfill_kurse"
-QUELLE = "massive_backfill"
+JOB = "backfill_prices"
+SOURCE = "massive_backfill"
 FIRST_DAY = "2025-11-11"
 # Massive Stocks Basic serves 2 years of history.
 HISTORY_DAYS = 2 * 365
@@ -92,7 +92,7 @@ def db_call(func, sleep, label="Database"):
 def day_inputs(cursor, day):
     """(tickers collected on day, day already backfilled)."""
     collected = fetch_column(cursor, DAY_TICKERS_SQL, (day,))
-    cursor.execute(KURS_DAY_STORED_SQL, (day, QUELLE))
+    cursor.execute(PRICE_DAY_STORED_SQL, (day, SOURCE))
     return collected, bool(cursor.fetchall())
 
 
@@ -104,8 +104,8 @@ def backfill(first, last, client, sleep, clock=time.monotonic):
     split_first = first - timedelta(days=SPLIT_LOOKBACK_DAYS)
     actions = corporate_action_rows(client.splits(split_first, last),
                                     client.dividends(first, last),
-                                    wanted_tickers(everyone), QUELLE, fetched, 1)
-    inserted = db_call(lambda c: insert_new(c, MASSNAHME_INSERT_SQL, actions)[0], sleep)
+                                    wanted_tickers(everyone), SOURCE, fetched, 1)
+    inserted = db_call(lambda c: insert_new(c, CORPORATE_ACTION_INSERT_SQL, actions)[0], sleep)
     log(f"Splits {split_first}..{last} and dividends {first}..{last}: {len(actions)} for "
         f"collected tickers, {inserted} new")
 
@@ -126,8 +126,8 @@ def backfill(first, last, client, sleep, clock=time.monotonic):
             log(f"[{n}/{len(days)}] {day}: no trading (holiday)")
             continue
         wanted = wanted_tickers(collected)
-        rows, missing = price_rows(results, wanted, day, QUELLE, utc_now(), 1)
-        count = db_call(lambda c: insert_new(c, KURS_INSERT_SQL, rows)[0], sleep)
+        rows, missing = price_rows(results, wanted, day, SOURCE, utc_now(), 1)
+        count = db_call(lambda c: insert_new(c, PRICE_INSERT_SQL, rows)[0], sleep)
         rows_total += count
         stored_days += 1
         remaining = len(days) - n
@@ -153,7 +153,7 @@ def main(argv=None, sleep=time.sleep):
         log(f"Warning: {args.first} is more than 2 years back; Massive's free plan "
             "may not serve it any more")
 
-    run = {"job": JOB, "datum": last, "start_utc": utc_now()}
+    run = {"job": JOB, "collection_date": last, "start_utc": utc_now()}
     try:
         stored, rows, empty, skipped = backfill(args.first, last, MassiveClient(sleep=sleep),
                                                 sleep)
@@ -163,15 +163,15 @@ def main(argv=None, sleep=time.sleep):
         log("Backfill interrupted; run it again to resume." if interrupted
             else "Backfill failed; run it again to resume.")
         if not interrupted:
-            send_telegram_msg(f"Kurs-Backfill fehlgeschlagen!\n"
-                              f"Grund: {html.escape(short_reason(exc))}", sleep)
-        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": f"{args.first}..{last}: {short_reason(exc)}"})
+            send_telegram_msg(f"Price backfill failed!\n"
+                              f"Reason: {html.escape(short_reason(exc))}", sleep)
+        record_run({**run, "end_utc": utc_now(), "status": "failed",
+                    "remark": f"{args.first}..{last}: {short_reason(exc)}"})
         return 1
-    note = (f"{args.first}..{last}: {stored} Tage gespeichert, {skipped} schon vorhanden, "
-            f"{empty} ohne Handel")
-    db_call(lambda c: insert_run(c, {**run, "ende_utc": utc_now(), "status": "ok",
-                                     "zeilen": rows, "bemerkung": note}), sleep)
+    note = (f"{args.first}..{last}: {stored} days stored, {skipped} already there, "
+            f"{empty} without trading")
+    db_call(lambda c: insert_run(c, {**run, "end_utc": utc_now(), "status": "ok",
+                                     "rows_written": rows, "remark": note}), sleep)
     log(f"Backfill done: {rows} rows. {note}")
     return 0
 

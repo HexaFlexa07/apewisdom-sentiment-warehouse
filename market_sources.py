@@ -1,4 +1,4 @@
-"""Market-data sources shared by marktdaten.py, aktien.py and the backfills.
+"""Market-data sources shared by market_data.py, shares.py and the backfills.
 
 - Massive (formerly Polygon.io), Stocks Basic plan: Grouped Daily, splits,
   dividends and Ticker Overview. The free plan allows 5 calls per minute; every
@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 import mysql.connector
 import requests
 
-from sammel_common import DUPLICATE_KEY_ERRNO, HTTP_TIMEOUT, TICKER_MAX, log, retry
+from collector_common import DUPLICATE_KEY_ERRNO, HTTP_TIMEOUT, TICKER_MAX, log, retry
 
 NEW_YORK = ZoneInfo("America/New_York")
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -79,7 +79,7 @@ SEC_RETRY_DELAYS = (10, 30, 60)
 SHARE_FORMS = frozenset({"10-Q", "10-K", "20-F", "40-F",
                          "10-Q/A", "10-K/A", "20-F/A", "40-F/A"})
 
-# Share-count concepts stored in edgar_aktien: the cover-page count first; the
+# Share-count concepts stored in edgar_shares: the cover-page count first; the
 # balance-sheet count is used only for issuers without any cover-page fact.
 DEI_SHARES = "dei:EntityCommonStockSharesOutstanding"
 GAAP_SHARES = "us-gaap:CommonStockSharesOutstanding"
@@ -89,26 +89,26 @@ SHARE_CONCEPTS = (DEI_SHARES, GAAP_SHARES)
 # SQL shared by several jobs
 # --------------------------------------------------------------------------
 
-DAY_TICKERS_SQL = "SELECT Ticker FROM daten_sammlung WHERE Date = %s ORDER BY Rang, Ticker"
-ALL_TICKERS_SQL = "SELECT DISTINCT Ticker FROM daten_sammlung"
+DAY_TICKERS_SQL = "SELECT Ticker FROM apewisdom_daily WHERE Date = %s ORDER BY `Rank`, Ticker"
+ALL_TICKERS_SQL = "SELECT DISTINCT Ticker FROM apewisdom_daily"
 
-KURS_INSERT_SQL = """INSERT INTO kurs_taeglich
-    (Date, Ticker, quelle, open_, high_, low_, close_, volume, vwap, trades,
-     abgerufen_utc, rekonstruiert)
+PRICE_INSERT_SQL = """INSERT INTO price_daily
+    (Date, Ticker, source, open_, high_, low_, close_, volume, vwap, trades,
+     fetched_utc, reconstructed)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-KURS_DAY_STORED_SQL = "SELECT 1 FROM kurs_taeglich WHERE Date = %s AND quelle = %s LIMIT 1"
+PRICE_DAY_STORED_SQL = "SELECT 1 FROM price_daily WHERE Date = %s AND source = %s LIMIT 1"
 
-MASSNAHME_INSERT_SQL = """INSERT INTO kapitalmassnahme
-    (Ticker, art, stichtag, quelle, split_von, split_zu, betrag, waehrung,
-     abgerufen_utc, rekonstruiert)
+CORPORATE_ACTION_INSERT_SQL = """INSERT INTO corporate_action
+    (Ticker, kind, effective_date, source, split_from, split_to, amount, currency,
+     fetched_utc, reconstructed)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 
-EDGAR_INSERT_SQL = """INSERT INTO edgar_aktien
-    (cik, accn, konzept, stichtag, wert, eingereicht, formular, abgerufen_utc)
+EDGAR_INSERT_SQL = """INSERT INTO edgar_shares
+    (cik, accn, concept, period_end, shares, filed, form, fetched_utc)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"""
 
-TICKER_CIK_SQL = "SELECT Ticker, cik, gueltig_ab FROM ticker_cik ORDER BY Ticker, gueltig_ab"
-TICKER_CIK_INSERT_SQL = "INSERT INTO ticker_cik (Ticker, cik, gueltig_ab) VALUES (%s, %s, %s)"
+TICKER_CIK_SQL = "SELECT Ticker, cik, valid_from FROM ticker_cik ORDER BY Ticker, valid_from"
+TICKER_CIK_INSERT_SQL = "INSERT INTO ticker_cik (Ticker, cik, valid_from) VALUES (%s, %s, %s)"
 
 
 class MissingApiKey(RuntimeError):
@@ -337,8 +337,8 @@ class MassiveClient:
 # Massive -> rows
 # --------------------------------------------------------------------------
 
-def price_rows(results, wanted, day, quelle, fetched_utc, rekonstruiert):
-    """kurs_taeglich rows for the wanted tickers (ApeWisdom spelling);
+def price_rows(results, wanted, day, source, fetched_utc, reconstructed):
+    """price_daily rows for the wanted tickers (ApeWisdom spelling);
     returns (rows, wanted tickers without a price that day)."""
     rows, found = [], set()
     for bar in results:
@@ -348,19 +348,19 @@ def price_rows(results, wanted, day, quelle, fetched_utc, rekonstruiert):
         if key not in wanted or key in found:
             continue
         found.add(key)
-        rows.append((day, wanted[key], quelle, to_decimal(bar.get("o"), 6),
+        rows.append((day, wanted[key], source, to_decimal(bar.get("o"), 6),
                      to_decimal(bar.get("h"), 6), to_decimal(bar.get("l"), 6),
                      to_decimal(bar.get("c"), 6), to_decimal(bar.get("v"), 4),
                      to_decimal(bar.get("vw"), 6), to_int(bar.get("n")),
-                     fetched_utc, rekonstruiert))
+                     fetched_utc, reconstructed))
     missing = [t for k, t in wanted.items() if k not in found]
     return rows, missing
 
 
-def corporate_action_rows(splits, dividends, wanted, quelle, fetched_utc, rekonstruiert):
-    """kapitalmassnahme rows for the wanted tickers.
+def corporate_action_rows(splits, dividends, wanted, source, fetched_utc, reconstructed):
+    """corporate_action rows for the wanted tickers.
 
-    The primary key is (Ticker, art, stichtag, quelle): several dividends of a
+    The primary key is (Ticker, kind, effective_date, source): several dividends of a
     ticker with the same ex-date in the same currency are summed (e.g. a
     regular plus a special dividend); a second split on the same day is
     logged and left out.
@@ -372,33 +372,33 @@ def corporate_action_rows(splits, dividends, wanted, quelle, fetched_utc, rekons
         key = ticker_key(s["ticker"])
         if key not in wanted or not s.get("execution_date"):
             continue
-        stichtag = parse_day(s["execution_date"][:10])
-        pk = (key, "split", stichtag)
+        effective = parse_day(s["execution_date"][:10])
+        pk = (key, "split", effective)
         if pk in out:
-            log(f"Second split of {wanted[key]} on {stichtag} left out")
+            log(f"Second split of {wanted[key]} on {effective} left out")
             continue
-        out[pk] = [wanted[key], "split", stichtag, quelle, to_decimal(s.get("split_from"), 6),
-                   to_decimal(s.get("split_to"), 6), None, None, fetched_utc, rekonstruiert]
+        out[pk] = [wanted[key], "split", effective, source, to_decimal(s.get("split_from"), 6),
+                   to_decimal(s.get("split_to"), 6), None, None, fetched_utc, reconstructed]
     for d in dividends:
         if not isinstance(d, dict) or not isinstance(d.get("ticker"), str):
             continue
         key = ticker_key(d["ticker"])
         if key not in wanted or not d.get("ex_dividend_date"):
             continue
-        stichtag = parse_day(d["ex_dividend_date"][:10])
+        effective = parse_day(d["ex_dividend_date"][:10])
         amount = to_decimal(d.get("cash_amount"), 6)
         currency = (d.get("currency") or None)
         currency = currency[:3].upper() if isinstance(currency, str) else None
-        pk = (key, "dividende", stichtag)
+        pk = (key, "dividend", effective)
         if pk in out:
             row = out[pk]
             if row[7] == currency and row[6] is not None and amount is not None:
                 row[6] += amount
             else:
-                log(f"Second dividend of {wanted[key]} on {stichtag} in another currency left out")
+                log(f"Second dividend of {wanted[key]} on {effective} in another currency left out")
             continue
-        out[pk] = [wanted[key], "dividende", stichtag, quelle, None, None, amount, currency,
-                   fetched_utc, rekonstruiert]
+        out[pk] = [wanted[key], "dividend", effective, source, None, None, amount, currency,
+                   fetched_utc, reconstructed]
     return [tuple(row) for row in out.values()]
 
 
@@ -495,12 +495,12 @@ def parse_master_index(text):
 
 
 def share_facts(companyfacts):
-    """edgar_aktien values (accn, konzept, stichtag, wert, eingereicht, formular)
+    """edgar_shares values (accn, concept, period_end, shares, filed, form)
     for the share-count concepts.
 
     Several facts with the same filing, concept and date are the counts of
     several share classes (e.g. GOOGL) and are summed, as in the round-2
-    method; the primary key (cik, accn, konzept, stichtag) holds one row.
+    method; the primary key (cik, accn, concept, period_end) holds one row.
     """
     facts = companyfacts.get("facts") or {}
     out = {}
@@ -557,8 +557,8 @@ def fetch_column(cursor, sql, params=()):
 
 
 def latest_ciks(mapping_rows, day=None):
-    """{ticker_key: cik} from ticker_cik rows (Ticker, cik, gueltig_ab): the
-    mapping valid on day (latest gueltig_ab <= day), or the earliest known one
+    """{ticker_key: cik} from ticker_cik rows (Ticker, cik, valid_from): the
+    mapping valid on day (latest valid_from <= day), or the earliest known one
     for a day before the first mapping; with day None the latest mapping."""
     by_ticker = {}
     for ticker, cik, valid_from in mapping_rows:

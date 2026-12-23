@@ -1,4 +1,4 @@
-"""Tests for marktquellen.py and marktdaten.py: trading-day mapping, ticker
+"""Tests for market_sources.py and market_data.py: trading-day mapping, ticker
 spelling, Massive pacing and pagination, the never-overwrite inserts, empty
 days and the EDGAR filing index.
 
@@ -17,22 +17,22 @@ from unittest import mock
 import mysql.connector
 import requests
 
-import marktdaten
-import marktquellen
-import sammel_common
+import collector_common
+import market_data
+import market_sources
 
 ENV = {"DB_PASSWORD": "pw", "TELEGRAM_BOT_TOKEN": "123:secret", "TELEGRAM_CHAT_ID": "42",
        "MASSIVE_API_KEY": "massive-secret-key"}
 
 # Primary key columns of the market-data tables (by position in the INSERT).
 PRIMARY_KEYS = {
-    "kurs_taeglich": (0, 1, 2),
-    "kapitalmassnahme": (0, 1, 2, 3),
-    "aktien_snapshot": (0, 1, 2),
-    "edgar_aktien": (0, 1, 2, 3),
+    "price_daily": (0, 1, 2),
+    "corporate_action": (0, 1, 2, 3),
+    "shares_snapshot": (0, 1, 2),
+    "edgar_shares": (0, 1, 2, 3),
     "ticker_cik": (0, 2),
-    "mcap_rekonstruiert": (0, 1, 2),
-    "finra_short_volumen": (0, 1),
+    "mcap_reconstructed": (0, 1, 2),
+    "finra_short_volume": (0, 1),
     "finra_short_interest": (0, 1),
 }
 
@@ -47,7 +47,7 @@ def key_part(value):
 
 
 class FakeDb:
-    """The tables as {name: {primary key: row}}, sammel_lauf as a list, and
+    """The tables as {name: {primary key: row}}, collector_run as a list, and
     query handlers {normalized SQL: func(db, params) -> rows}."""
 
     def __init__(self, collected=None):
@@ -67,18 +67,18 @@ class FakeDb:
         self.handlers[norm(sql)] = func
 
     def add_default_handlers(self):
-        mq = marktquellen
+        mq = market_sources
         self.handle(mq.DAY_TICKERS_SQL, lambda db, p: [(t,) for t in db.collected.get(p[0], [])])
         self.handle(mq.ALL_TICKERS_SQL, lambda db, p: [
             (t,) for t in dict.fromkeys(t for ts in db.collected.values() for t in ts)])
-        self.handle(mq.KURS_DAY_STORED_SQL, lambda db, p: [
-            (1,) for r in db.rows("kurs_taeglich") if (r[0], r[2]) == tuple(p)][:1])
+        self.handle(mq.PRICE_DAY_STORED_SQL, lambda db, p: [
+            (1,) for r in db.rows("price_daily") if (r[0], r[2]) == tuple(p)][:1])
         self.handle(mq.TICKER_CIK_SQL, lambda db, p: sorted(
             (r[0], r[1], r[2]) for r in db.rows("ticker_cik")))
-        self.handle(marktdaten.EDGAR_DONE_SQL, lambda db, p: [
-            (d,) for d in dict.fromkeys(r["datum"] for r in db.runs if r["job"] == "edgar"
-                                        and r["status"] in ("ok", "uebersprungen")
-                                        and r["datum"] >= p[0])])
+        self.handle(market_data.EDGAR_DONE_SQL, lambda db, p: [
+            (d,) for d in dict.fromkeys(r["collection_date"] for r in db.runs if r["job"] == "edgar"
+                                        and r["status"] in ("ok", "skipped")
+                                        and r["collection_date"] >= p[0])])
 
 
 class FakeConnection:
@@ -111,8 +111,8 @@ class FakeCursor:
 
     def execute(self, sql, params=()):
         db, sql = self.conn.db, norm(sql)
-        if sql.startswith("INSERT INTO sammel_lauf"):
-            self.conn.pending_runs.append(dict(zip(sammel_common.RUN_FIELDS, params)))
+        if sql.startswith("INSERT INTO collector_run"):
+            self.conn.pending_runs.append(dict(zip(collector_common.RUN_FIELDS, params)))
         elif sql.startswith("INSERT INTO "):
             table = sql.split()[2]
             key = tuple(key_part(params[i]) for i in PRIMARY_KEYS[table])
@@ -185,42 +185,42 @@ class TradingDayTest(unittest.TestCase):
     def test_nightly_run_gets_the_us_day_just_ended(self):
         # 02:30 Berlin (CET) = 20:30 New York (EST) of the previous day
         now = datetime(2026, 12, 19, 1, 30, tzinfo=timezone.utc)
-        self.assertEqual(marktquellen.us_market_day(now), date(2026, 12, 18))
+        self.assertEqual(market_sources.us_market_day(now), date(2026, 12, 18))
 
     def test_offset_weeks_in_march(self):
         # US already on daylight time, Berlin not yet: 02:30 Berlin = 21:30 New York
         now = datetime(2026, 3, 11, 1, 30, tzinfo=timezone.utc)
-        self.assertEqual(marktquellen.us_market_day(now), date(2026, 3, 10))
+        self.assertEqual(market_sources.us_market_day(now), date(2026, 3, 10))
 
     def test_before_the_data_is_published_the_previous_day(self):
         # 20:00 New York: today's data is not out yet
         now = datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc)
-        self.assertEqual(marktquellen.us_market_day(now), date(2026, 12, 17))
+        self.assertEqual(market_sources.us_market_day(now), date(2026, 12, 17))
         # a manual run during the Berlin day (morning in New York)
         now = datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)
-        self.assertEqual(marktquellen.us_market_day(now), date(2026, 12, 18))
+        self.assertEqual(market_sources.us_market_day(now), date(2026, 12, 18))
 
     def test_weekend(self):
-        self.assertFalse(marktquellen.is_weekday(date(2026, 12, 19)))
-        self.assertTrue(marktquellen.is_weekday(DAY))
+        self.assertFalse(market_sources.is_weekday(date(2026, 12, 19)))
+        self.assertTrue(market_sources.is_weekday(DAY))
 
 
 class TickerFilterTest(unittest.TestCase):
     def test_spellings_map_to_the_apewisdom_spelling(self):
         for spelling in ("BRK.B", "BRK-B", "BRK B", "brk.b", "BRK/B"):
-            self.assertEqual(marktquellen.ticker_key(spelling), "BRK.B")
+            self.assertEqual(market_sources.ticker_key(spelling), "BRK.B")
 
     def test_wanted_adds_benchmarks_once_and_skips_long_tickers(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            wanted = marktquellen.wanted_tickers(["GME", "spy", "BRK.B", "ABCDEFGHIJK"])
+            wanted = market_sources.wanted_tickers(["GME", "spy", "BRK.B", "ABCDEFGHIJK"])
         self.assertEqual(wanted, {"GME": "GME", "SPY": "spy", "BRK.B": "BRK.B", "IWM": "IWM"})
 
     def test_price_rows_filter_and_store_the_apewisdom_spelling(self):
-        wanted = marktquellen.wanted_tickers(["GME", "BRK.B", "AIRE"])
+        wanted = market_sources.wanted_tickers(["GME", "BRK.B", "AIRE"])
         results = [bar("GME", 25.5), bar("BRK-B", 480.0), bar("AAPL"), bar("SPY", 600.0),
                    bar("GME", 99.0), {"no": "ticker"}]
         fetched = datetime(2026, 12, 19, 1, 30)
-        rows, missing = marktquellen.price_rows(results, wanted, DAY, "massive", fetched, 0)
+        rows, missing = market_sources.price_rows(results, wanted, DAY, "massive", fetched, 0)
         self.assertEqual([r[1] for r in rows], ["GME", "BRK.B", "SPY"])
         self.assertEqual(sorted(missing), ["AIRE", "IWM"])
         gme = rows[0]
@@ -229,7 +229,7 @@ class TickerFilterTest(unittest.TestCase):
                                Decimal("25.000000"), 77, fetched, 0))
 
     def test_corporate_actions(self):
-        wanted = marktquellen.wanted_tickers(["GME", "BRK.B", "AAA"])
+        wanted = market_sources.wanted_tickers(["GME", "BRK.B", "AAA"])
         splits = [{"ticker": "GME", "execution_date": "2026-12-15", "split_from": 1,
                    "split_to": 4},
                   {"ticker": "XYZ", "execution_date": "2026-12-15", "split_from": 1,
@@ -240,13 +240,13 @@ class TickerFilterTest(unittest.TestCase):
                       "currency": "usd"},
                      {"ticker": "AAA", "ex_dividend_date": "2026-12-16", "cash_amount": 1.0,
                       "currency": "USD"}]
-        rows = marktquellen.corporate_action_rows(splits, dividends, wanted, "massive", "t", 0)
+        rows = market_sources.corporate_action_rows(splits, dividends, wanted, "massive", "t", 0)
         by_key = {(r[0], r[1]): r for r in rows}
-        self.assertEqual(set(by_key), {("GME", "split"), ("BRK.B", "dividende"),
-                                       ("AAA", "dividende")})
+        self.assertEqual(set(by_key), {("GME", "split"), ("BRK.B", "dividend"),
+                                       ("AAA", "dividend")})
         self.assertEqual(by_key[("GME", "split")][4:6], (Decimal("1.000000"), Decimal("4.000000")))
         # regular + special dividend on the same ex-date: summed
-        self.assertEqual(by_key[("AAA", "dividende")][6:8], (Decimal("1.250000"), "USD"))
+        self.assertEqual(by_key[("AAA", "dividend")][6:8], (Decimal("1.250000"), "USD"))
 
 
 class PacerTest(unittest.TestCase):
@@ -265,7 +265,7 @@ class PacerTest(unittest.TestCase):
         self.now += seconds
 
     def pacer(self):
-        return marktquellen.MassivePacer(self.path, sleep=self.sleep, clock=self.clock)
+        return market_sources.MassivePacer(self.path, sleep=self.sleep, clock=self.clock)
 
     def test_calls_are_spaced_across_processes(self):
         first, second = self.pacer(), self.pacer()   # two jobs sharing the file
@@ -286,7 +286,7 @@ class PacerTest(unittest.TestCase):
     def test_deadline_stops_before_claiming_a_slot(self):
         pacer = self.pacer()
         pacer.wait()
-        with self.assertRaises(marktquellen.DeadlineReached):
+        with self.assertRaises(market_sources.DeadlineReached):
             pacer.wait(deadline=self.now + 5)
         self.assertEqual(self.sleeps, [])
         pacer.wait(deadline=self.now + 13)
@@ -306,7 +306,7 @@ class MassiveClientTest(unittest.TestCase):
         self.pacer = FakePacer()
         self.sleeps = []
         self.output = io.StringIO()
-        self.client = marktquellen.MassiveClient(api_key="massive-secret-key", pacer=self.pacer,
+        self.client = market_sources.MassiveClient(api_key="massive-secret-key", pacer=self.pacer,
                                                  sleep=self.sleeps.append, session=self.http)
 
     def test_key_only_in_the_header(self):
@@ -343,7 +343,7 @@ class MassiveClientTest(unittest.TestCase):
         self.http.route("/v2/aggs/grouped", lambda u, p: answers.pop(0))
         with contextlib.redirect_stdout(self.output):
             self.assertEqual(self.client.grouped_daily(DAY), [])
-        self.assertEqual(self.sleeps, [marktquellen.MASSIVE_RETRY_DELAYS[0]])
+        self.assertEqual(self.sleeps, [market_sources.MASSIVE_RETRY_DELAYS[0]])
         self.assertEqual(self.pacer.waits, 2)
 
     def test_forbidden_is_not_retried(self):
@@ -357,8 +357,8 @@ class MassiveClientTest(unittest.TestCase):
 
     def test_missing_key(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(marktquellen.MissingApiKey):
-                marktquellen.MassiveClient(pacer=self.pacer)
+            with self.assertRaises(market_sources.MissingApiKey):
+                market_sources.MassiveClient(pacer=self.pacer)
 
 
 INDEX = """Description:           Daily Index of EDGAR Dissemination Feed by Company Name
@@ -389,15 +389,15 @@ def companyfacts(*facts, gaap=()):
 
 class EdgarParsingTest(unittest.TestCase):
     def test_master_index(self):
-        rows = marktquellen.parse_master_index(INDEX)
+        rows = market_sources.parse_master_index(INDEX)
         self.assertEqual(rows[0], (1326380, "10-Q"))
         self.assertEqual(len(rows), 4)
-        self.assertEqual(marktquellen.filing_ciks(rows, {1326380, 1067983}), [1067983, 1326380])
-        self.assertEqual(marktquellen.filing_ciks(rows, {1326380}), [1326380])
+        self.assertEqual(market_sources.filing_ciks(rows, {1326380, 1067983}), [1067983, 1326380])
+        self.assertEqual(market_sources.filing_ciks(rows, {1326380}), [1326380])
 
     def test_index_without_data_section_is_rejected(self):
         with self.assertRaises(ValueError):
-            marktquellen.parse_master_index("<html>busy</html>")
+            market_sources.parse_master_index("<html>busy</html>")
 
     def test_share_facts_keep_the_filing_date_and_sum_share_classes(self):
         facts = companyfacts(("2026-10-31", 300, "A-1", "2026-12-10", "10-Q"),
@@ -405,41 +405,41 @@ class EdgarParsingTest(unittest.TestCase):
                              ("2026-07-31", 900, "A-0", "2026-09-09", "10-Q"),
                              ("bad", 1, "A-9", "2026-01-01", "10-Q"),
                              gaap=[("2026-10-31", 1000, "A-1", "2026-12-10", "10-Q")])
-        rows = sorted(marktquellen.share_facts(facts))
-        self.assertIn(("A-1", marktquellen.DEI_SHARES, date(2026, 10, 31), 1000,
+        rows = sorted(market_sources.share_facts(facts))
+        self.assertIn(("A-1", market_sources.DEI_SHARES, date(2026, 10, 31), 1000,
                        date(2026, 12, 10), "10-Q"), rows)
-        self.assertIn(("A-0", marktquellen.DEI_SHARES, date(2026, 7, 31), 900,
+        self.assertIn(("A-0", market_sources.DEI_SHARES, date(2026, 7, 31), 900,
                        date(2026, 9, 9), "10-Q"), rows)
-        self.assertIn(("A-1", marktquellen.GAAP_SHARES, date(2026, 10, 31), 1000,
+        self.assertIn(("A-1", market_sources.GAAP_SHARES, date(2026, 10, 31), 1000,
                        date(2026, 12, 10), "10-Q"), rows)
         self.assertEqual(len(rows), 3)
 
     def test_sec_ticker_list(self):
         data = {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple"},
                 "8": {"cik_str": 1067983, "ticker": "BRK-B", "title": "Berkshire"}}
-        self.assertEqual(marktquellen.parse_sec_tickers(data), {"AAPL": 320193, "BRK.B": 1067983})
+        self.assertEqual(market_sources.parse_sec_tickers(data), {"AAPL": 320193, "BRK.B": 1067983})
 
     def test_ticker_cik_rows_only_for_new_or_changed_mappings(self):
         mapping = [("GME", 1326380, date(2026, 1, 1)), ("OLD", 5, date(2026, 1, 1))]
         sec = {"GME": 1326380, "OLD": 6, "BRK.B": 1067983}
-        rows = marktquellen.new_ticker_cik_rows(sec, ["GME", "OLD", "BRK.B", "NOSEC"], mapping, DAY)
+        rows = market_sources.new_ticker_cik_rows(sec, ["GME", "OLD", "BRK.B", "NOSEC"], mapping, DAY)
         self.assertEqual(rows, [("OLD", 6, DAY), ("BRK.B", 1067983, DAY)])
-        self.assertEqual(marktquellen.latest_ciks(mapping + rows, date(2026, 6, 1))["OLD"], 5)
-        self.assertEqual(marktquellen.latest_ciks(mapping + rows)["OLD"], 6)
+        self.assertEqual(market_sources.latest_ciks(mapping + rows, date(2026, 6, 1))["OLD"], 5)
+        self.assertEqual(market_sources.latest_ciks(mapping + rows)["OLD"], 6)
         # before the first known mapping the earliest one is used
-        self.assertEqual(marktquellen.latest_ciks(mapping, date(2025, 1, 1))["OLD"], 5)
+        self.assertEqual(market_sources.latest_ciks(mapping, date(2025, 1, 1))["OLD"], 5)
 
     def test_sec_user_agent_comes_from_env_with_a_generic_default(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertIn("example.org", marktquellen.sec_user_agent())
+            self.assertIn("example.org", market_sources.sec_user_agent())
         with mock.patch.dict(os.environ, {"SEC_USER_AGENT": "me research x@y.z"}):
-            self.assertEqual(marktquellen.SecClient(sleep=lambda s: None).headers["User-Agent"],
+            self.assertEqual(market_sources.SecClient(sleep=lambda s: None).headers["User-Agent"],
                              "me research x@y.z")
 
 
 @mock.patch.dict(os.environ, ENV)
-@mock.patch.object(marktdaten, "load_dotenv", lambda: None)
-class MarktdatenMainTest(unittest.TestCase):
+@mock.patch.object(market_data, "load_dotenv", lambda: None)
+class MarketDataMainTest(unittest.TestCase):
     def setUp(self):
         self.db = FakeDb(collected={DAY: ["GME", "BRK.B", "AIRE"],
                                     date(2026, 12, 17): ["GME", "KO"]})
@@ -463,11 +463,11 @@ class MarktdatenMainTest(unittest.TestCase):
         self.indexed = {date(2026, 12, 17)}
         self.sleeps = []
         patches = [
-            mock.patch.object(sammel_common.mysql.connector, "connect", side_effect=self.db.connect),
-            mock.patch.object(marktquellen.requests, "get", side_effect=self.http.get),
-            mock.patch.object(sammel_common.requests, "post"),
-            mock.patch.object(marktquellen, "MassivePacer", lambda **kw: FakePacer()),
-            mock.patch.object(marktdaten, "us_market_day", lambda: DAY),
+            mock.patch.object(collector_common.mysql.connector, "connect", side_effect=self.db.connect),
+            mock.patch.object(market_sources.requests, "get", side_effect=self.http.get),
+            mock.patch.object(collector_common.requests, "post"),
+            mock.patch.object(market_sources, "MassivePacer", lambda **kw: FakePacer()),
+            mock.patch.object(market_data, "us_market_day", lambda: DAY),
         ]
         started = [p.start() for p in patches]
         self.post = started[2]
@@ -483,12 +483,12 @@ class MarktdatenMainTest(unittest.TestCase):
 
     def run_main(self, *argv):
         with contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
-            return marktdaten.main(list(argv), sleep=self.sleeps.append)
+            return market_data.main(list(argv), sleep=self.sleeps.append)
 
     def run_prices(self, *argv):
         """A run whose edgar job finds every index day of the last weeks handled."""
         for n in range(21):
-            self.db.runs.append({"job": "edgar", "datum": DAY - timedelta(days=n), "status": "ok"})
+            self.db.runs.append({"job": "edgar", "collection_date": DAY - timedelta(days=n), "status": "ok"})
         return self.run_main(*argv)
 
     def runs(self, job):
@@ -496,98 +496,98 @@ class MarktdatenMainTest(unittest.TestCase):
 
     def test_stores_filtered_prices_and_corporate_actions(self):
         self.assertEqual(self.run_main(), 0)
-        prices = {r[1]: r for r in self.db.rows("kurs_taeglich")}
+        prices = {r[1]: r for r in self.db.rows("price_daily")}
         self.assertEqual(set(prices), {"GME", "BRK.B", "SPY", "IWM"})
         self.assertEqual(prices["GME"][6], Decimal("25.000000"))
         self.assertEqual({(r[2], r[11]) for r in prices.values()}, {("massive", 0)})
-        actions = {(r[0], r[1]) for r in self.db.rows("kapitalmassnahme")}
+        actions = {(r[0], r[1]) for r in self.db.rows("corporate_action")}
         # KO was collected another day: its split is kept too
-        self.assertEqual(actions, {("KO", "split"), ("GME", "dividende")})
-        (run,) = self.runs("kurse")
-        self.assertEqual((run["status"], run["datum"], run["zeilen"]), ("ok", DAY, 6))
-        self.assertIn("4 von 5 Tickern mit Kurs", run["bemerkung"])
+        self.assertEqual(actions, {("KO", "split"), ("GME", "dividend")})
+        (run,) = self.runs("prices")
+        self.assertEqual((run["status"], run["collection_date"], run["rows_written"]), ("ok", DAY, 6))
+        self.assertIn("4 of 5 tickers with a price", run["remark"])
         self.post.assert_not_called()      # Telegram only on failure
 
     def test_stored_day_is_not_fetched_again(self):
         self.assertEqual(self.run_prices(), 0)
-        before = dict(self.db.tables["kurs_taeglich"])
+        before = dict(self.db.tables["price_daily"])
         calls = len(self.http.calls)
         self.assertEqual(self.run_prices(), 0)
         self.assertEqual(len(self.http.calls), calls)
-        self.assertEqual(self.db.tables["kurs_taeglich"], before)
-        self.assertEqual([r["status"] for r in self.runs("kurse")], ["ok", "uebersprungen"])
+        self.assertEqual(self.db.tables["price_daily"], before)
+        self.assertEqual([r["status"] for r in self.runs("prices")], ["ok", "skipped"])
 
     def test_existing_corporate_action_is_skipped_not_overwritten(self):
-        old = ("GME", "dividende", date(2026, 12, 16), "massive", None, None, Decimal("9"),
+        old = ("GME", "dividend", date(2026, 12, 16), "massive", None, None, Decimal("9"),
                "USD", "old", 0)
-        key = ("GME", "DIVIDENDE", date(2026, 12, 16), "MASSIVE")
-        self.db.tables["kapitalmassnahme"][key] = old
+        key = ("GME", "DIVIDEND", date(2026, 12, 16), "MASSIVE")
+        self.db.tables["corporate_action"][key] = old
         self.assertEqual(self.run_prices(), 0)
-        self.assertEqual(self.db.tables["kapitalmassnahme"][key], old)
-        self.assertEqual(self.runs("kurse")[0]["zeilen"], 5)
+        self.assertEqual(self.db.tables["corporate_action"][key], old)
+        self.assertEqual(self.runs("prices")[0]["rows_written"], 5)
 
     def test_empty_weekend_day_is_skipped(self):
         self.grouped = []
         saturday = date(2026, 12, 19)
         self.assertEqual(self.run_prices("--date", "2026-12-19"), 0)
         self.assertEqual(self.sleeps, [])
-        (run,) = self.runs("kurse")
-        self.assertEqual((run["status"], run["datum"]), ("uebersprungen", saturday))
-        self.assertEqual(self.db.rows("kurs_taeglich"), [])
+        (run,) = self.runs("prices")
+        self.assertEqual((run["status"], run["collection_date"]), ("skipped", saturday))
+        self.assertEqual(self.db.rows("price_daily"), [])
         self.assertFalse(any("splits" in c[0] for c in self.http.calls))
         self.post.assert_not_called()
 
     def test_empty_weekday_is_asked_again_then_skipped(self):
         self.grouped = []
         self.assertEqual(self.run_prices(), 0)
-        self.assertEqual(self.sleeps, list(marktdaten.EMPTY_RETRY_DELAYS))
-        self.assertEqual(self.runs("kurse")[0]["status"], "uebersprungen")
+        self.assertEqual(self.sleeps, list(market_data.EMPTY_RETRY_DELAYS))
+        self.assertEqual(self.runs("prices")[0]["status"], "skipped")
         self.post.assert_not_called()
 
     def test_manual_past_day_is_marked_reconstructed(self):
         self.db.collected[date(2026, 12, 16)] = ["GME"]
         self.assertEqual(self.run_prices("--date", "2026-12-16"), 0)
-        self.assertEqual({r[11] for r in self.db.rows("kurs_taeglich")}, {1})
+        self.assertEqual({r[11] for r in self.db.rows("price_daily")}, {1})
 
     def test_no_collection_stores_only_benchmarks(self):
         self.db.collected = {}
         self.assertEqual(self.run_prices(), 0)
-        self.assertEqual({r[1] for r in self.db.rows("kurs_taeglich")}, {"SPY", "IWM"})
-        self.assertEqual(self.runs("kurse")[0]["status"], "uebersprungen")
+        self.assertEqual({r[1] for r in self.db.rows("price_daily")}, {"SPY", "IWM"})
+        self.assertEqual(self.runs("prices")[0]["status"], "skipped")
 
     def test_failed_corporate_actions_store_prices_as_partial(self):
         self.http.route("/stocks/v1/dividends", lambda u, p: FakeResponse(403, {}))
         self.assertEqual(self.run_prices(), 0)
-        self.assertEqual(len(self.db.rows("kurs_taeglich")), 4)
-        self.assertEqual(self.runs("kurse")[0]["status"], "teilweise")
+        self.assertEqual(len(self.db.rows("price_daily")), 4)
+        self.assertEqual(self.runs("prices")[0]["status"], "partial")
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
-        self.assertIn("Kurse 2026-12-18 unvollständig", text)
+        self.assertIn("Prices 2026-12-18 incomplete", text)
 
     def test_massive_failure_is_reported_without_the_key(self):
         self.http.route("/v2/aggs/grouped", lambda u, p: FakeResponse(401, {}))
         self.assertEqual(self.run_prices(), 1)
-        (run,) = self.runs("kurse")
-        self.assertEqual(run["status"], "fehler")
+        (run,) = self.runs("prices")
+        self.assertEqual(run["status"], "failed")
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
-        self.assertIn("Kurse 2026-12-18 fehlgeschlagen", text)
+        self.assertIn("Prices 2026-12-18 failed", text)
         self.assertNotIn("massive-secret-key", self.output.getvalue() + text + str(run))
 
     def test_missing_key_fails_prices_but_edgar_still_runs(self):
         with mock.patch.dict(os.environ, {"MASSIVE_API_KEY": ""}):
             self.assertEqual(self.run_main(), 1)
-        self.assertEqual(self.runs("kurse")[0]["status"], "fehler")
+        self.assertEqual(self.runs("prices")[0]["status"], "failed")
         self.assertEqual(self.runs("edgar")[-1]["status"], "ok")
 
     def test_edgar_stores_facts_of_collected_filers_with_filing_date(self):
         self.assertEqual(self.run_main(), 0)
-        facts = self.db.rows("edgar_aktien")
+        facts = self.db.rows("edgar_shares")
         self.assertEqual([(r[0], r[1], r[3], r[4], r[5]) for r in facts],
                          [(1326380, "0001326380-26-000099", date(2026, 12, 5), 447_000_000,
                            date(2026, 12, 17))])
         mapped = {r[0]: r[1] for r in self.db.rows("ticker_cik")}
         self.assertEqual(mapped, {"GME": 1326380, "KO": 21344})
         edgar_runs = [r for r in self.runs("edgar") if r["status"] == "ok"]
-        self.assertEqual([(r["datum"], r["zeilen"], r["seiten_ok"]) for r in edgar_runs],
+        self.assertEqual([(r["collection_date"], r["rows_written"], r["pages_ok"]) for r in edgar_runs],
                          [(date(2026, 12, 17), 1, 1)])
         # only CIKs of collected tickers are fetched (not 999999 or Berkshire)
         self.assertEqual(sum("companyfacts" in c[0] for c in self.http.calls), 1)
@@ -596,13 +596,13 @@ class MarktdatenMainTest(unittest.TestCase):
     def test_edgar_retries_unpublished_days_and_gives_up_after_the_grace(self):
         self.assertEqual(self.run_main(), 0)
         # 12-11..12-16 are not published: within the grace they get no entry
-        handled = {r["datum"] for r in self.runs("edgar")}
+        handled = {r["collection_date"] for r in self.runs("edgar")}
         self.assertEqual(handled, {date(2026, 12, 17), date(2026, 12, 11), date(2026, 12, 14)})
-        statuses = {r["datum"]: r["status"] for r in self.runs("edgar")}
-        self.assertEqual(statuses[date(2026, 12, 11)], "uebersprungen")
+        statuses = {r["collection_date"]: r["status"] for r in self.runs("edgar")}
+        self.assertEqual(statuses[date(2026, 12, 11)], "skipped")
         self.indexed.add(date(2026, 12, 16))
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.runs("edgar")[-1]["datum"], date(2026, 12, 16))
+        self.assertEqual(self.runs("edgar")[-1]["collection_date"], date(2026, 12, 16))
         # handled days are not asked again
         index_calls = [c[0] for c in self.http.calls if "daily-index" in c[0]]
         self.assertEqual(sum("20261217" in u for u in index_calls), 1)
@@ -610,33 +610,33 @@ class MarktdatenMainTest(unittest.TestCase):
     def test_edgar_partial_when_companyfacts_fail(self):
         self.http.route("companyfacts/CIK0001326380", lambda u, p: FakeResponse(500))
         self.assertEqual(self.run_main(), 0)
-        run = [r for r in self.runs("edgar") if r["datum"] == date(2026, 12, 17)][0]
-        self.assertEqual(run["status"], "teilweise")
-        self.assertIn("1326380", run["bemerkung"])
+        run = [r for r in self.runs("edgar") if r["collection_date"] == date(2026, 12, 17)][0]
+        self.assertEqual(run["status"], "partial")
+        self.assertIn("1326380", run["remark"])
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
-        self.assertIn("EDGAR 2026-12-18 unvollständig", text)
+        self.assertIn("EDGAR 2026-12-18 incomplete", text)
 
 
     def test_edgar_failure_is_logged_with_the_index_day(self):
-        real = marktdaten.write_rows
+        real = market_data.write_rows
 
         def write_rows(batches, run):
             if run["job"] == "edgar":
-                raise sammel_common.mysql.connector.errors.ProgrammingError(
+                raise collector_common.mysql.connector.errors.ProgrammingError(
                     msg="INSERT command denied", errno=1142)
             return real(batches, run)
 
-        with mock.patch.object(marktdaten, "write_rows", write_rows):
+        with mock.patch.object(market_data, "write_rows", write_rows):
             self.assertEqual(self.run_main(), 1)
-        failed = [r for r in self.runs("edgar") if r["status"] == "fehler"]
-        self.assertEqual([r["datum"] for r in failed], [date(2026, 12, 17)])
-        self.assertIn("INSERT command denied", failed[0]["bemerkung"])
-        self.assertNotIn(DAY, {r["datum"] for r in self.runs("edgar")})
+        failed = [r for r in self.runs("edgar") if r["status"] == "failed"]
+        self.assertEqual([r["collection_date"] for r in failed], [date(2026, 12, 17)])
+        self.assertIn("INSERT command denied", failed[0]["remark"])
+        self.assertNotIn(DAY, {r["collection_date"] for r in self.runs("edgar")})
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
-        self.assertIn("EDGAR 2026-12-18 fehlgeschlagen", text)
+        self.assertIn("EDGAR 2026-12-18 failed", text)
         # the day is not done: the next run handles it again
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.runs("edgar")[-1]["datum"], date(2026, 12, 17))
+        self.assertEqual(self.runs("edgar")[-1]["collection_date"], date(2026, 12, 17))
         self.assertEqual(self.runs("edgar")[-1]["status"], "ok")
 
 

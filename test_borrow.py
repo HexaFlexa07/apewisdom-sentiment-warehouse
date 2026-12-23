@@ -1,4 +1,4 @@
-"""Tests for leihe.py: IBKR file parsing, download fallback and the no-overwrite snapshot.
+"""Tests for borrow.py: IBKR file parsing, download fallback and the no-overwrite snapshot.
 
 Network and database are mocked; run with: python -m unittest
 """
@@ -15,8 +15,8 @@ from unittest import mock
 import mysql.connector
 import requests
 
-import leihe
-import sammel_common
+import borrow
+import collector_common
 
 ENV = {"DB_PASSWORD": "pw", "TELEGRAM_BOT_TOKEN": "123:secret", "TELEGRAM_CHAT_ID": "42"}
 
@@ -39,63 +39,63 @@ def ibkr_text(lines=LINES, eof=None, bof="#BOF|2026.12.21|10:10:34"):
 
 class ParseFileTest(unittest.TestCase):
     def test_parses_values_and_formats(self):
-        parsed = leihe.parse_file(ibkr_text())
-        self.assertEqual(parsed["stand"], datetime(2026, 12, 21, 10, 10, 34))
+        parsed = borrow.parse_file(ibkr_text())
+        self.assertEqual(parsed["file_time"], datetime(2026, 12, 21, 10, 10, 34))
         self.assertEqual(parsed["bof"], "#BOF|2026.12.21|10:10:34")
         rows = parsed["rows"]
-        self.assertEqual(rows["GME"], {"verfuegbar": 10000000, "verfuegbar_mehr": 1,
-                                       "gebuehr_pct": Decimal("0.3911"),
+        self.assertEqual(rows["GME"], {"available": 10000000, "available_capped": 1,
+                                       "fee_pct": Decimal("0.3911"),
                                        "rebate_pct": Decimal("3.7489"), "ibkr_conid": 36285627})
         self.assertEqual(rows["BYND"]["rebate_pct"], Decimal("-58.1436"))
-        self.assertEqual((rows["BYND"]["verfuegbar"], rows["BYND"]["verfuegbar_mehr"]), (200000, 0))
-        self.assertEqual((rows["NAFEE"]["gebuehr_pct"], rows["NAFEE"]["rebate_pct"],
-                          rows["NAFEE"]["verfuegbar"]), (None, None, None))
+        self.assertEqual((rows["BYND"]["available"], rows["BYND"]["available_capped"]), (200000, 0))
+        self.assertEqual((rows["NAFEE"]["fee_pct"], rows["NAFEE"]["rebate_pct"],
+                          rows["NAFEE"]["available"]), (None, None, None))
 
     def test_only_usd_rows_and_class_symbols_with_dot(self):
-        rows = leihe.parse_file(ibkr_text())["rows"]
+        rows = borrow.parse_file(ibkr_text())["rows"]
         self.assertNotIn("4OS", rows)
         self.assertIn("BRK.B", rows)
         self.assertNotIn("BRK B", rows)
 
     def test_first_line_of_a_symbol_wins(self):
         lines = LINES + ["GME|USD|GAMESTOP DUPLICATE|999|X|1.0|9.9|5|B|"]
-        self.assertEqual(leihe.parse_file(ibkr_text(lines))["rows"]["GME"]["ibkr_conid"], 36285627)
+        self.assertEqual(borrow.parse_file(ibkr_text(lines))["rows"]["GME"]["ibkr_conid"], 36285627)
 
     def test_eof_count_mismatch_is_incomplete(self):
-        with self.assertRaisesRegex(leihe.IncompleteFile, "#EOF says 9"):
-            leihe.parse_file(ibkr_text(eof=9))
+        with self.assertRaisesRegex(borrow.IncompleteFile, "#EOF says 9"):
+            borrow.parse_file(ibkr_text(eof=9))
 
     def test_truncated_file_is_incomplete(self):
         truncated = ibkr_text().rsplit("#EOF", 1)[0]
-        with self.assertRaisesRegex(leihe.IncompleteFile, "truncated"):
-            leihe.parse_file(truncated)
+        with self.assertRaisesRegex(borrow.IncompleteFile, "truncated"):
+            borrow.parse_file(truncated)
 
     def test_missing_header_is_incomplete(self):
-        with self.assertRaisesRegex(leihe.IncompleteFile, "#BOF"):
-            leihe.parse_file("<html>maintenance</html>\n")
+        with self.assertRaisesRegex(borrow.IncompleteFile, "#BOF"):
+            borrow.parse_file("<html>maintenance</html>\n")
 
     def test_bad_number_is_rejected(self):
         lines = ["BAD|USD|BAD CORP|1|X|1.0|oops|5|B|"]
         with self.assertRaises(ValueError):
-            leihe.parse_file(ibkr_text(lines))
+            borrow.parse_file(ibkr_text(lines))
 
 
 class SnapshotRowsTest(unittest.TestCase):
-    def test_missing_ticker_is_stored_with_in_datei_zero(self):
-        parsed = leihe.parse_file(ibkr_text())
+    def test_missing_ticker_is_stored_with_in_file_zero(self):
+        parsed = borrow.parse_file(ibkr_text())
         fetched = datetime(2026, 12, 21, 15, 5, 3)
-        rows = leihe.snapshot_rows(["GME", "brk.b", "AIRE"], parsed, date(2026, 12, 21), "1605",
+        rows = borrow.snapshot_rows(["GME", "brk.b", "AIRE"], parsed, date(2026, 12, 21), "1605",
                                    fetched)
         gme, brk, aire = rows
-        self.assertEqual(gme, (date(2026, 12, 21), "GME", "1605", parsed["stand"], 1, 10000000, 1,
+        self.assertEqual(gme, (date(2026, 12, 21), "GME", "1605", parsed["file_time"], 1, 10000000, 1,
                                Decimal("0.3911"), Decimal("3.7489"), 36285627, fetched))
         self.assertEqual(brk[1], "brk.b")  # stored in the ApeWisdom spelling
         self.assertEqual(brk[4], 1)
-        self.assertEqual(aire, (date(2026, 12, 21), "AIRE", "1605", parsed["stand"], 0, None, 0,
+        self.assertEqual(aire, (date(2026, 12, 21), "AIRE", "1605", parsed["file_time"], 0, None, 0,
                                 None, None, None, fetched))
 
     def test_benchmarks_are_added_once(self):
-        self.assertEqual(leihe.wanted_tickers(["spy", "GME"]), ["spy", "GME", "IWM"])
+        self.assertEqual(borrow.wanted_tickers(["spy", "GME"]), ["spy", "GME", "IWM"])
 
 
 class DownloadTest(unittest.TestCase):
@@ -103,10 +103,10 @@ class DownloadTest(unittest.TestCase):
         self.output = io.StringIO()
 
     def download(self, https, ftp):
-        with mock.patch.object(leihe, "download_https", side_effect=https), \
-                mock.patch.object(leihe, "download_ftp", side_effect=ftp), \
+        with mock.patch.object(borrow, "download_https", side_effect=https), \
+                mock.patch.object(borrow, "download_ftp", side_effect=ftp), \
                 contextlib.redirect_stdout(self.output):
-            return leihe.download_file()
+            return borrow.download_file()
 
     def test_https_is_used_first(self):
         ftp = mock.Mock()
@@ -129,14 +129,14 @@ class DownloadTest(unittest.TestCase):
             self.download(requests.ConnectionError("down"), ftplib.error_perm("530 Login incorrect"))
 
     def test_ftp_errors_are_retried(self):
-        self.assertTrue(leihe.is_transient_download_error(ftplib.error_temp("421")))
-        self.assertTrue(leihe.is_transient_download_error(leihe.IncompleteFile("short")))
-        self.assertFalse(leihe.is_transient_download_error(KeyError("x")))
+        self.assertTrue(borrow.is_transient_download_error(ftplib.error_temp("421")))
+        self.assertTrue(borrow.is_transient_download_error(borrow.IncompleteFile("short")))
+        self.assertFalse(borrow.is_transient_download_error(KeyError("x")))
 
 
 class FakeDb:
-    """daten_sammlung (tickers per day), leihe_snapshot with its PRIMARY KEY
-    (Date, Ticker, slot) under a _ci collation, and the sammel_lauf run log."""
+    """apewisdom_daily (tickers per day), borrow_snapshot with its PRIMARY KEY
+    (Date, Ticker, slot) under a _ci collation, and the collector_run run log."""
 
     def __init__(self, collected=()):
         self.collected = {date.today(): list(collected)}
@@ -176,15 +176,15 @@ class FakeCursor:
 
     def execute(self, sql, values):
         db = self.conn.db
-        if sql.startswith("SELECT Ticker FROM daten_sammlung"):
+        if sql.startswith("SELECT Ticker FROM apewisdom_daily"):
             self.result = [(t,) for t in db.collected.get(values[0], [])]
-        elif sql.startswith("SELECT 1 FROM leihe_snapshot"):
+        elif sql.startswith("SELECT 1 FROM borrow_snapshot"):
             self.result = [(1,)] if any((day, slot) == values
                                         for (day, t, slot) in db.snapshot) else []
-        elif sql.startswith("SELECT 1 FROM sammel_lauf"):
-            self.result = [(1,)] if any(r["job"] == "apewisdom" and r["datum"] == values[0]
+        elif sql.startswith("SELECT 1 FROM collector_run"):
+            self.result = [(1,)] if any(r["job"] == "apewisdom" and r["collection_date"] == values[0]
                                         for r in db.runs) else []
-        elif sql.startswith("INSERT INTO leihe_snapshot"):
+        elif sql.startswith("INSERT INTO borrow_snapshot"):
             if len(values[1]) > 10:
                 raise mysql.connector.errors.DataError(msg="Data too long", errno=1406)
             key = (values[0], values[1].upper(), values[2])
@@ -192,8 +192,8 @@ class FakeCursor:
                 raise mysql.connector.errors.IntegrityError(msg="Duplicate entry", errno=1062)
             self.conn.pending[key] = values
             self.rowcount = 1
-        elif sql.startswith("INSERT INTO sammel_lauf"):
-            self.conn.pending_runs.append(dict(zip(sammel_common.RUN_FIELDS, values)))
+        elif sql.startswith("INSERT INTO collector_run"):
+            self.conn.pending_runs.append(dict(zip(collector_common.RUN_FIELDS, values)))
             self.rowcount = 1
         else:
             raise AssertionError(f"unexpected SQL: {sql}")
@@ -203,16 +203,16 @@ class FakeCursor:
 
 
 @mock.patch.dict(os.environ, ENV)
-@mock.patch.object(leihe, "load_dotenv", lambda: None)
+@mock.patch.object(borrow, "load_dotenv", lambda: None)
 class MainTest(unittest.TestCase):
     def setUp(self):
         self.sleeps = []
         self.db = FakeDb(collected=["GME", "BRK.B", "AIRE", "SPY"])
         patches = [
-            mock.patch.object(leihe.mysql.connector, "connect", side_effect=self.db.connect),
-            mock.patch.object(leihe.requests, "post"),
-            mock.patch.object(leihe, "download_https", return_value=ibkr_text().encode()),
-            mock.patch.object(leihe, "download_ftp", return_value=ibkr_text().encode()),
+            mock.patch.object(borrow.mysql.connector, "connect", side_effect=self.db.connect),
+            mock.patch.object(borrow.requests, "post"),
+            mock.patch.object(borrow, "download_https", return_value=ibkr_text().encode()),
+            mock.patch.object(borrow, "download_ftp", return_value=ibkr_text().encode()),
         ]
         self.connect, self.post, self.https, self.ftp = [p.start() for p in patches]
         for p in patches:
@@ -221,7 +221,7 @@ class MainTest(unittest.TestCase):
 
     def run_main(self, slot="1605"):
         with contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
-            return leihe.main(["--slot", slot], sleep=self.sleeps.append)
+            return borrow.main(["--slot", slot], sleep=self.sleeps.append)
 
     def stored(self, slot="1605"):
         return {t: v for (day, t, s), v in self.db.snapshot.items() if s == slot}
@@ -234,9 +234,9 @@ class MainTest(unittest.TestCase):
                          {"GME": 1, "BRK.B": 1, "AIRE": 0, "SPY": 1, "IWM": 1})
         self.assertEqual(stored["GME"][3], datetime(2026, 12, 21, 10, 10, 34))
         (run,) = self.db.runs
-        self.assertEqual((run["job"], run["status"], run["zeilen"]), ("leihe_1605", "ok", 5))
-        self.assertEqual(run["quelle_stand"], "#BOF|2026.12.21|10:10:34")
-        self.assertIn("4 von 5 in Datei", run["bemerkung"])
+        self.assertEqual((run["job"], run["status"], run["rows_written"]), ("borrow_1605", "ok", 5))
+        self.assertEqual(run["source_timestamp"], "#BOF|2026.12.21|10:10:34")
+        self.assertIn("4 of 5 in file", run["remark"])
         self.post.assert_not_called()  # Telegram only on failure
         self.ftp.assert_not_called()
 
@@ -247,7 +247,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.https.assert_not_called()
         self.assertEqual(self.db.snapshot, before)
-        self.assertEqual([r["status"] for r in self.db.runs], ["ok", "uebersprungen"])
+        self.assertEqual([r["status"] for r in self.db.runs], ["ok", "skipped"])
         self.assertIn("already stored", self.output.getvalue())
 
     def test_slots_are_independent(self):
@@ -255,18 +255,18 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main("2145"), 0)
         self.assertEqual(len(self.stored("1605")), 5)
         self.assertEqual(len(self.stored("2145")), 5)
-        self.assertEqual([r["job"] for r in self.db.runs], ["leihe_1605", "leihe_2145"])
+        self.assertEqual([r["job"] for r in self.db.runs], ["borrow_1605", "borrow_2145"])
 
     def collector_failed(self):
         self.db.collected = {}
-        self.db.runs.append({"job": "apewisdom", "datum": date.today(), "status": "fehler"})
+        self.db.runs.append({"job": "apewisdom", "collection_date": date.today(), "status": "failed"})
 
     def test_after_failed_collection_only_benchmarks_are_stored(self):
         self.collector_failed()
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.sleeps, [])  # the collector run is over: no waiting
         self.assertEqual(set(self.stored()), {"SPY", "IWM"})
-        self.assertEqual(self.db.runs[-1]["status"], "uebersprungen")
+        self.assertEqual(self.db.runs[-1]["status"], "skipped")
         self.post.assert_not_called()
 
     def test_waits_while_the_collector_is_still_running(self):
@@ -276,18 +276,18 @@ class MainTest(unittest.TestCase):
             self.sleeps.append(delay)
             if len(self.sleeps) == 2:
                 self.db.collected = {date.today(): ["GME"]}
-                self.db.runs.append({"job": "apewisdom", "datum": date.today(), "status": "ok"})
+                self.db.runs.append({"job": "apewisdom", "collection_date": date.today(), "status": "ok"})
 
         with contextlib.redirect_stdout(self.output):
-            self.assertEqual(leihe.main(["--slot", "1605"], sleep=collector_finishes), 0)
-        self.assertEqual(self.sleeps, list(leihe.COLLECTOR_WAIT_DELAYS[:2]))
+            self.assertEqual(borrow.main(["--slot", "1605"], sleep=collector_finishes), 0)
+        self.assertEqual(self.sleeps, list(borrow.COLLECTOR_WAIT_DELAYS[:2]))
         self.assertEqual(set(self.stored()), {"GME", "SPY", "IWM"})
         self.assertEqual(self.db.runs[-1]["status"], "ok")
 
     def test_waiting_for_the_collector_is_bounded(self):
         self.db.collected = {}
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.sleeps, list(leihe.COLLECTOR_WAIT_DELAYS))
+        self.assertEqual(self.sleeps, list(borrow.COLLECTOR_WAIT_DELAYS))
         self.assertLessEqual(sum(self.sleeps), 30 * 60)
         self.assertEqual(set(self.stored()), {"SPY", "IWM"})
 
@@ -300,7 +300,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.https.assert_not_called()
         self.assertEqual(self.db.snapshot, before)
-        self.assertEqual(self.db.runs[-1]["status"], "uebersprungen")
+        self.assertEqual(self.db.runs[-1]["status"], "skipped")
         self.assertEqual(self.sleeps, [])
         # The later slot covers the tickers of the fallback collection.
         self.assertEqual(self.run_main("2145"), 0)
@@ -317,18 +317,18 @@ class MainTest(unittest.TestCase):
         self.https.side_effect = requests.ConnectionError("down")
         self.ftp.side_effect = ftplib.error_temp("421 Service not available")
         self.assertEqual(self.run_main(), 1)
-        self.assertEqual(self.sleeps, list(leihe.DOWNLOAD_RETRY_DELAYS))
-        self.assertEqual(self.https.call_count, len(leihe.DOWNLOAD_RETRY_DELAYS) + 1)
+        self.assertEqual(self.sleeps, list(borrow.DOWNLOAD_RETRY_DELAYS))
+        self.assertEqual(self.https.call_count, len(borrow.DOWNLOAD_RETRY_DELAYS) + 1)
         self.assertEqual(self.db.snapshot, {})
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
-        self.assertIn("Leihe-Snapshot 1605 fehlgeschlagen", text)
-        self.assertEqual([r["status"] for r in self.db.runs], ["fehler"])
+        self.assertIn("Borrow snapshot 1605 failed", text)
+        self.assertEqual([r["status"] for r in self.db.runs], ["failed"])
 
     def test_incomplete_file_is_retried(self):
         self.https.return_value = ibkr_text(eof=99).encode()
         self.ftp.side_effect = [ibkr_text(eof=99).encode(), ibkr_text().encode()]
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.sleeps, [leihe.DOWNLOAD_RETRY_DELAYS[0]])
+        self.assertEqual(self.sleeps, [borrow.DOWNLOAD_RETRY_DELAYS[0]])
         self.assertEqual(len(self.stored()), 5)
 
     def test_row_stored_meanwhile_leaves_data_untouched(self):
@@ -336,19 +336,19 @@ class MainTest(unittest.TestCase):
         other = (date.today(), "GME", "1605")
 
         def other_run_commits_first(cursor, sql, values):
-            if sql.startswith("INSERT INTO leihe_snapshot") and other not in self.db.snapshot:
+            if sql.startswith("INSERT INTO borrow_snapshot") and other not in self.db.snapshot:
                 self.db.snapshot[other] = "other run"
             real_execute(cursor, sql, values)
 
         with mock.patch.object(FakeCursor, "execute", other_run_commits_first):
             self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.db.snapshot, {other: "other run"})
-        self.assertEqual(self.db.runs[-1]["status"], "uebersprungen")
+        self.assertEqual(self.db.runs[-1]["status"], "skipped")
         self.post.assert_not_called()
 
     def test_unknown_slot_is_rejected(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            leihe.main(["--slot", "1200"])
+            borrow.main(["--slot", "1200"])
 
 
 if __name__ == "__main__":

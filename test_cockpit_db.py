@@ -15,22 +15,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cockpit_db as db  # noqa: E402
 
 COLUMNS = [
-    ("daten_sammlung", "Date", "date"),
-    ("daten_sammlung", "Rang", "int"),
-    ("daten_sammlung", "Ticker", "varchar"),
-    ("daten_sammlung", "Name", "varchar"),
-    ("daten_sammlung", "Mentions", "int"),
-    ("sammel_lauf", "id", "bigint"),
-    ("sammel_lauf", "job", "varchar"),
-    ("sammel_lauf", "start_utc", "datetime"),
-    ("sammel_lauf", "status", "enum"),
-    ("leihe_snapshot", "Date", "date"),
-    ("leihe_snapshot", "Ticker", "varchar"),
-    ("leihe_snapshot", "slot", "enum"),
-    ("leihe_snapshot", "gebuehr_pct", "decimal"),
+    ("apewisdom_daily", "Date", "date"),
+    ("apewisdom_daily", "Rank", "int"),
+    ("apewisdom_daily", "Ticker", "varchar"),
+    ("apewisdom_daily", "Name", "varchar"),
+    ("apewisdom_daily", "Mentions", "int"),
+    ("collector_run", "id", "bigint"),
+    ("collector_run", "job", "varchar"),
+    ("collector_run", "start_utc", "datetime"),
+    ("collector_run", "status", "enum"),
+    ("borrow_snapshot", "Date", "date"),
+    ("borrow_snapshot", "Ticker", "varchar"),
+    ("borrow_snapshot", "slot", "enum"),
+    ("borrow_snapshot", "fee_pct", "decimal"),
 ]
-PKS = [("daten_sammlung", "Date"), ("daten_sammlung", "Ticker"), ("sammel_lauf", "id"),
-       ("leihe_snapshot", "Date"), ("leihe_snapshot", "Ticker"), ("leihe_snapshot", "slot")]
+PKS = [("apewisdom_daily", "Date"), ("apewisdom_daily", "Ticker"), ("collector_run", "id"),
+       ("borrow_snapshot", "Date"), ("borrow_snapshot", "Ticker"), ("borrow_snapshot", "slot")]
 
 
 def schema():
@@ -44,67 +44,67 @@ def cond(table, column, text):
 class SchemaTest(unittest.TestCase):
     def test_tables_columns_and_primary_keys_in_order(self):
         s = schema()
-        self.assertEqual(sorted(s.tables), ["daten_sammlung", "leihe_snapshot", "sammel_lauf"])
-        self.assertEqual(s.table("daten_sammlung").column_names,
-                         ["Date", "Rang", "Ticker", "Name", "Mentions"])
-        self.assertEqual(s.table("leihe_snapshot").primary_key, ["Date", "Ticker", "slot"])
+        self.assertEqual(sorted(s.tables), ["apewisdom_daily", "borrow_snapshot", "collector_run"])
+        self.assertEqual(s.table("apewisdom_daily").column_names,
+                         ["Date", "Rank", "Ticker", "Name", "Mentions"])
+        self.assertEqual(s.table("borrow_snapshot").primary_key, ["Date", "Ticker", "slot"])
 
     def test_unknown_table_and_column_are_rejected(self):
         s = schema()
         with self.assertRaises(db.QueryError):
             s.table("mysql.user")
         with self.assertRaises(db.QueryError):
-            s.table("daten_sammlung; DROP TABLE x")
+            s.table("apewisdom_daily; DROP TABLE x")
         with self.assertRaises(db.QueryError):
-            s.table("daten_sammlung").column("password")
+            s.table("apewisdom_daily").column("password")
 
     def test_column_kinds(self):
-        t = schema().table("sammel_lauf")
-        self.assertEqual([c.kind for c in t.columns], ["zahl", "text", "zeit", "text"])
+        t = schema().table("collector_run")
+        self.assertEqual([c.kind for c in t.columns], ["number", "text", "datetime", "text"])
 
 
 class FilterTest(unittest.TestCase):
     def test_empty_filter_is_none(self):
-        self.assertIsNone(cond("daten_sammlung", "Ticker", "  "))
+        self.assertIsNone(cond("apewisdom_daily", "Ticker", "  "))
 
     def test_plain_text_is_contains_and_plain_number_is_equals(self):
-        self.assertEqual(cond("daten_sammlung", "Ticker", "gm"),
+        self.assertEqual(cond("apewisdom_daily", "Ticker", "gm"),
                          db.Condition("Ticker", "contains", "gm"))
-        self.assertEqual(cond("daten_sammlung", "Rang", "5"), db.Condition("Rang", "=", Decimal(5)))
-        self.assertEqual(cond("daten_sammlung", "Date", "2026-12-01"),
+        self.assertEqual(cond("apewisdom_daily", "Rank", "5"), db.Condition("Rank", "=", Decimal(5)))
+        self.assertEqual(cond("apewisdom_daily", "Date", "2026-12-01"),
                          db.Condition("Date", "=", date(2026, 12, 1)))
 
     def test_operators_range_and_empty(self):
-        self.assertEqual(cond("daten_sammlung", "Ticker", "=GME"), db.Condition("Ticker", "=", "GME"))
-        self.assertEqual(cond("daten_sammlung", "Rang", "<= 10"),
-                         db.Condition("Rang", "<=", Decimal(10)))
-        self.assertEqual(cond("daten_sammlung", "Rang", "!=3").op, "!=")
-        self.assertEqual(cond("daten_sammlung", "Date", "2026-12-01..2026-12-20"),
+        self.assertEqual(cond("apewisdom_daily", "Ticker", "=GME"), db.Condition("Ticker", "=", "GME"))
+        self.assertEqual(cond("apewisdom_daily", "Rank", "<= 10"),
+                         db.Condition("Rank", "<=", Decimal(10)))
+        self.assertEqual(cond("apewisdom_daily", "Rank", "!=3").op, "!=")
+        self.assertEqual(cond("apewisdom_daily", "Date", "2026-12-01..2026-12-20"),
                          db.Condition("Date", "between", date(2026, 12, 1), date(2026, 12, 20)))
-        self.assertEqual(cond("leihe_snapshot", "gebuehr_pct", "leer").op, "null")
-        self.assertEqual(cond("leihe_snapshot", "gebuehr_pct", "!LEER").op, "notnull")
-        self.assertEqual(cond("leihe_snapshot", "gebuehr_pct", ">0,5").value, Decimal("0.5"))
-        self.assertEqual(cond("sammel_lauf", "start_utc", ">=2026-12-01").value,
+        self.assertEqual(cond("borrow_snapshot", "fee_pct", "empty").op, "null")
+        self.assertEqual(cond("borrow_snapshot", "fee_pct", "!EMPTY").op, "notnull")
+        self.assertEqual(cond("borrow_snapshot", "fee_pct", ">0,5").value, Decimal("0.5"))
+        self.assertEqual(cond("collector_run", "start_utc", ">=2026-12-01").value,
                          datetime(2026, 12, 1))
 
     def test_values_are_checked_against_the_column_type(self):
-        for column, text in (("Rang", "abc"), ("Rang", ">NaN"), ("Date", "gestern"),
-                             ("Rang", "1..x"), ("Rang", ">"), ("Date", "..2026-01-01")):
+        for column, text in (("Rank", "abc"), ("Rank", ">NaN"), ("Date", "yesterday"),
+                             ("Rank", "1..x"), ("Rank", ">"), ("Date", "..2026-01-01")):
             with self.subTest(text=text), self.assertRaises(db.QueryError):
-                cond("daten_sammlung", column, text)
+                cond("apewisdom_daily", column, text)
 
 
 class QueryTest(unittest.TestCase):
     def test_select_quotes_names_and_passes_values_as_parameters(self):
         s = schema()
         conditions = [db.Condition("Ticker", "=", "GME' OR 1=1 --"),
-                      db.Condition("Rang", "<=", Decimal(10))]
-        sql, params, sort, direction = db.build_select(s, "daten_sammlung", conditions,
+                      db.Condition("Rank", "<=", Decimal(10))]
+        sql, params, sort, direction = db.build_select(s, "apewisdom_daily", conditions,
                                                        "Mentions", "desc", limit=50, offset=100)
         self.assertEqual(
             sql,
-            "SELECT `Date`, `Rang`, `Ticker`, `Name`, `Mentions` FROM `daten_sammlung`"
-            " WHERE `Ticker` = %s AND `Rang` <= %s"
+            "SELECT `Date`, `Rank`, `Ticker`, `Name`, `Mentions` FROM `apewisdom_daily`"
+            " WHERE `Ticker` = %s AND `Rank` <= %s"
             " ORDER BY `Mentions` DESC, `Date` ASC, `Ticker` ASC LIMIT %s OFFSET %s")
         self.assertEqual(params, ["GME' OR 1=1 --", Decimal(10), 50, 100])
         self.assertEqual((sort, direction), ("Mentions", "desc"))
@@ -118,51 +118,51 @@ class QueryTest(unittest.TestCase):
 
     def test_default_order_is_newest_first(self):
         s = schema()
-        sql, _, sort, direction = db.build_select(s, "sammel_lauf")
+        sql, _, sort, direction = db.build_select(s, "collector_run")
         self.assertTrue(sql.endswith("ORDER BY `id` DESC"))
         self.assertEqual((sort, direction), ("id", "desc"))
-        sql, _, _, _ = db.build_select(s, "leihe_snapshot")
+        sql, _, _, _ = db.build_select(s, "borrow_snapshot")
         self.assertTrue(sql.endswith("ORDER BY `Date` DESC, `Ticker` ASC, `slot` ASC"))
 
     def test_contains_escapes_like_wildcards(self):
         s = schema()
-        sql, params, _, _ = db.build_select(s, "daten_sammlung",
+        sql, params, _, _ = db.build_select(s, "apewisdom_daily",
                                             [db.Condition("Name", "contains", "50%_a\\b")])
         self.assertIn("`Name` LIKE %s", sql)
         self.assertEqual(params, ["%50\\%\\_a\\\\b%"])
 
     def test_between_and_null(self):
         s = schema()
-        sql, params = db.build_count(s, "leihe_snapshot", [
+        sql, params = db.build_count(s, "borrow_snapshot", [
             db.Condition("Date", "between", date(2026, 1, 1), date(2026, 2, 1)),
-            db.Condition("gebuehr_pct", "null")])
-        self.assertEqual(sql, "SELECT COUNT(*) FROM `leihe_snapshot` WHERE `Date` BETWEEN %s AND %s"
-                              " AND `gebuehr_pct` IS NULL")
+            db.Condition("fee_pct", "null")])
+        self.assertEqual(sql, "SELECT COUNT(*) FROM `borrow_snapshot` WHERE `Date` BETWEEN %s AND %s"
+                              " AND `fee_pct` IS NULL")
         self.assertEqual(params, [date(2026, 1, 1), date(2026, 2, 1)])
 
     def test_unknown_names_are_rejected(self):
         s = schema()
         cases = [
             lambda: db.build_select(s, "users"),
-            lambda: db.build_select(s, "daten_sammlung", sort="Rang; DROP TABLE daten_sammlung"),
-            lambda: db.build_select(s, "daten_sammlung", sort="Rang", direction="desc; --"),
-            lambda: db.build_select(s, "daten_sammlung", [db.Condition("secret", "=", 1)]),
-            lambda: db.build_select(s, "daten_sammlung", columns=["Ticker", "1"]),
-            lambda: db.build_select(s, "daten_sammlung", [db.Condition("Rang", "OR", 1)]),
-            lambda: db.build_select(s, "daten_sammlung", limit=0),
-            lambda: db.build_select(s, "daten_sammlung", limit=10, offset=-1),
+            lambda: db.build_select(s, "apewisdom_daily", sort="Rank; DROP TABLE apewisdom_daily"),
+            lambda: db.build_select(s, "apewisdom_daily", sort="Rank", direction="desc; --"),
+            lambda: db.build_select(s, "apewisdom_daily", [db.Condition("secret", "=", 1)]),
+            lambda: db.build_select(s, "apewisdom_daily", columns=["Ticker", "1"]),
+            lambda: db.build_select(s, "apewisdom_daily", [db.Condition("Rank", "OR", 1)]),
+            lambda: db.build_select(s, "apewisdom_daily", limit=0),
+            lambda: db.build_select(s, "apewisdom_daily", limit=10, offset=-1),
         ]
         for i, case in enumerate(cases):
             with self.subTest(case=i), self.assertRaises(db.QueryError):
                 case()
 
     def test_filters_from_request_parameters(self):
-        table = schema().table("daten_sammlung")
+        table = schema().table("apewisdom_daily")
         conditions = db.conditions_from_params(
-            table, {"f.Ticker": "=GME", "f.Rang": "", "page": "2", "sort": "Rang"})
+            table, {"f.Ticker": "=GME", "f.Rank": "", "page": "2", "sort": "Rank"})
         self.assertEqual(conditions, [db.Condition("Ticker", "=", "GME")])
         with self.assertRaises(db.QueryError):
-            db.conditions_from_params(table, {"f.passwort": "x"})
+            db.conditions_from_params(table, {"f.password": "x"})
 
     def test_quote_ident_doubles_backticks(self):
         self.assertEqual(db.quote_ident("a`b"), "`a``b`")
@@ -192,7 +192,7 @@ class ReadOnlyAccountTest(unittest.TestCase):
         grants = [
             "GRANT USAGE ON *.* TO `cockpit`@`localhost` IDENTIFIED BY PASSWORD '*ABC'",
             "GRANT SELECT ON `apewisdom_database`.* TO `cockpit`@`localhost`",
-            "GRANT SELECT (`Ticker`, `Date`) ON `apewisdom_database`.`daten_sammlung` TO `c`@`%`",
+            "GRANT SELECT (`Ticker`, `Date`) ON `apewisdom_database`.`apewisdom_daily` TO `c`@`%`",
             "GRANT SELECT, SHOW VIEW ON `apewisdom_database`.* TO `c`@`localhost`",
         ]
         self.assertEqual(db.disallowed_privileges(grants), set())
@@ -204,7 +204,7 @@ class ReadOnlyAccountTest(unittest.TestCase):
             "GRANT SELECT, INSERT ON `apewisdom_database`.* TO `apewisdom`@`localhost`": {"INSERT"},
             "GRANT PROXY ON ''@'%' TO 'root'@'localhost' WITH GRANT OPTION":
                 {"PROXY", "GRANT OPTION"},
-            "GRANT DELETE ON `apewisdom_database`.`sammel_lauf` TO `c`@`localhost`": {"DELETE"},
+            "GRANT DELETE ON `apewisdom_database`.`collector_run` TO `c`@`localhost`": {"DELETE"},
             "GRANT `writer` TO `c`@`localhost`": {"ROLE"},
         }
         for line, expected in cases.items():

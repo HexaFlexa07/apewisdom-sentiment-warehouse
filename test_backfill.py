@@ -1,4 +1,4 @@
-"""Tests for backfill_kurse.py and backfill_mcap.py: resumable price backfill,
+"""Tests for backfill_prices.py and backfill_mcap.py: resumable price backfill,
 point-in-time share counts (known from the day after filing), splits, the
 split-basis correction and its flag, and the separation from live tables.
 
@@ -14,11 +14,11 @@ from datetime import date, timedelta
 from decimal import Decimal
 from unittest import mock
 
-import backfill_kurse
 import backfill_mcap
-import marktquellen
-import sammel_common
-from test_marktdaten import (ENV, FakeDb, FakeHttp, FakePacer, FakeResponse, bar,
+import backfill_prices
+import collector_common
+import market_sources
+from test_market_data import (ENV, FakeDb, FakeHttp, FakePacer, FakeResponse, bar,
                              companyfacts)
 
 D = date
@@ -34,14 +34,14 @@ def rec(asof, filed, val):
 
 class ShareRecordsTest(unittest.TestCase):
     def test_cover_page_concept_wins_over_balance_sheet(self):
-        rows = [("A-1", marktquellen.DEI_SHARES, D(2026, 9, 30), 100, D(2026, 11, 5)),
-                ("A-1", marktquellen.GAAP_SHARES, D(2026, 9, 30), 90, D(2026, 11, 5))]
+        rows = [("A-1", market_sources.DEI_SHARES, D(2026, 9, 30), 100, D(2026, 11, 5)),
+                ("A-1", market_sources.GAAP_SHARES, D(2026, 9, 30), 90, D(2026, 11, 5))]
         self.assertEqual(backfill_mcap.share_records(rows),
                          [rec(D(2026, 9, 30), D(2026, 11, 5), 100)])
 
     def test_balance_sheet_concept_without_cover_page(self):
-        rows = [("A-1", marktquellen.GAAP_SHARES, D(2026, 9, 30), 90, D(2026, 11, 5)),
-                ("A-0", marktquellen.GAAP_SHARES, D(2026, 6, 30), 0, D(2026, 8, 5))]
+        rows = [("A-1", market_sources.GAAP_SHARES, D(2026, 9, 30), 90, D(2026, 11, 5)),
+                ("A-0", market_sources.GAAP_SHARES, D(2026, 6, 30), 0, D(2026, 8, 5))]
         self.assertEqual(backfill_mcap.share_records(rows),
                          [rec(D(2026, 9, 30), D(2026, 11, 5), 90)])
 
@@ -80,7 +80,7 @@ class ReconstructTest(unittest.TestCase):
         self.assertEqual(by_day[D(2026, 11, 20)][3], 10_000_000)
         self.assertEqual(by_day[D(2026, 11, 20)][8], Decimal("210000000.00"))
         self.assertEqual(by_day[D(2026, 11, 20)][2:7],
-                         ("runde2_edgar_v1", 10_000_000, "edgar", D(2026, 11, 6), 0))
+                         ("round2_edgar_v1", 10_000_000, "edgar", D(2026, 11, 6), 0))
         self.assertEqual(by_day[D(2026, 11, 20)][7], Decimal("21.000000"))
 
     def test_count_dated_on_the_wrong_side_of_a_split_is_corrected_and_flagged(self):
@@ -115,12 +115,12 @@ class ReconstructTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
-# backfill_kurse
+# backfill_prices
 # --------------------------------------------------------------------------
 
 @mock.patch.dict(os.environ, ENV)
-@mock.patch.object(backfill_kurse, "load_dotenv", lambda: None)
-class BackfillKurseTest(unittest.TestCase):
+@mock.patch.object(backfill_prices, "load_dotenv", lambda: None)
+class BackfillPricesTest(unittest.TestCase):
     FIRST = D(2025, 11, 11)          # Tuesday
 
     def setUp(self):
@@ -134,11 +134,11 @@ class BackfillKurseTest(unittest.TestCase):
             {"ticker": "AMC", "execution_date": "2025-08-01", "split_from": 10, "split_to": 1}]}))
         self.http.route("/stocks/v1/dividends", lambda u, p: FakeResponse(200, {"results": []}))
         patches = [
-            mock.patch.object(sammel_common.mysql.connector, "connect", side_effect=self.db.connect),
-            mock.patch.object(marktquellen.requests, "get", side_effect=self.http.get),
-            mock.patch.object(sammel_common.requests, "post"),
-            mock.patch.object(marktquellen, "MassivePacer", lambda **kw: FakePacer()),
-            mock.patch.object(backfill_kurse, "us_market_day", lambda: D(2025, 11, 18)),
+            mock.patch.object(collector_common.mysql.connector, "connect", side_effect=self.db.connect),
+            mock.patch.object(market_sources.requests, "get", side_effect=self.http.get),
+            mock.patch.object(collector_common.requests, "post"),
+            mock.patch.object(market_sources, "MassivePacer", lambda **kw: FakePacer()),
+            mock.patch.object(backfill_prices, "us_market_day", lambda: D(2025, 11, 18)),
         ]
         self.post = [p.start() for p in patches][2]
         for p in patches:
@@ -146,7 +146,7 @@ class BackfillKurseTest(unittest.TestCase):
         self.output = io.StringIO()
 
     def grouped(self, url, params):
-        day = marktquellen.parse_day(url.rsplit("/", 1)[-1])
+        day = market_sources.parse_day(url.rsplit("/", 1)[-1])
         if day in self.holidays:
             return FakeResponse(200, {"status": "OK", "resultsCount": 0})
         return FakeResponse(200, {"status": "OK", "results": [
@@ -155,7 +155,7 @@ class BackfillKurseTest(unittest.TestCase):
 
     def run_main(self, *argv):
         with contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
-            return backfill_kurse.main(list(argv), sleep=lambda s: None)
+            return backfill_prices.main(list(argv), sleep=lambda s: None)
 
     def grouped_days(self):
         return [c[0].rsplit("/", 1)[-1] for c in self.http.calls if "/v2/aggs" in c[0]]
@@ -165,7 +165,7 @@ class BackfillKurseTest(unittest.TestCase):
         # 11-15/16 are a weekend: no calls
         self.assertEqual(self.grouped_days(), ["2025-11-11", "2025-11-12", "2025-11-13",
                                                "2025-11-14", "2025-11-17"])
-        rows = self.db.rows("kurs_taeglich")
+        rows = self.db.rows("price_daily")
         self.assertEqual({(r[2], r[11]) for r in rows}, {("massive_backfill", 1)})
         per_day = {}
         for r in rows:
@@ -174,24 +174,24 @@ class BackfillKurseTest(unittest.TestCase):
                                    D(2025, 11, 12): {"GME", "SPY", "IWM"},
                                    D(2025, 11, 14): {"AMC", "SPY", "IWM"},
                                    D(2025, 11, 17): {"SPY", "IWM"}})
-        (split,) = self.db.rows("kapitalmassnahme")
+        (split,) = self.db.rows("corporate_action")
         self.assertEqual(split[:4], ("AMC", "split", D(2025, 8, 1), "massive_backfill"))
         self.assertEqual(split[9], 1)
         splits_call = [c for c in self.http.calls if "splits" in c[0]][0]
         self.assertEqual(splits_call[1]["execution_date.gte"],
-                         (self.FIRST - timedelta(days=backfill_kurse.SPLIT_LOOKBACK_DAYS))
+                         (self.FIRST - timedelta(days=backfill_prices.SPLIT_LOOKBACK_DAYS))
                          .isoformat())
         (run,) = self.db.runs
-        self.assertEqual((run["job"], run["status"], run["datum"], run["zeilen"]),
-                         ("backfill_kurse", "ok", D(2025, 11, 17), 13))
-        self.assertIn("1 ohne Handel", run["bemerkung"])
+        self.assertEqual((run["job"], run["status"], run["collection_date"], run["rows_written"]),
+                         ("backfill_prices", "ok", D(2025, 11, 17), 13))
+        self.assertIn("1 without trading", run["remark"])
 
     def test_resume_skips_stored_days_and_never_overwrites(self):
         self.http.route("/v2/aggs/grouped", lambda u, p: (_ for _ in ()).throw(KeyboardInterrupt)
                         if u.endswith("2025-11-14") else self.grouped(u, p))
         self.assertEqual(self.run_main("--from", "2025-11-11", "--to", "2025-11-17"), 1)
-        self.assertEqual(self.db.runs[-1]["status"], "fehler")
-        stored = dict(self.db.tables["kurs_taeglich"])
+        self.assertEqual(self.db.runs[-1]["status"], "failed")
+        stored = dict(self.db.tables["price_daily"])
         self.assertEqual({k[0] for k in stored}, {D(2025, 11, 11), D(2025, 11, 12)})
         self.post.assert_not_called()          # interrupted by hand: no alarm
         self.http.calls.clear()
@@ -200,22 +200,22 @@ class BackfillKurseTest(unittest.TestCase):
         # days already stored are not fetched again; the holiday is asked again
         self.assertEqual(self.grouped_days(), ["2025-11-13", "2025-11-14", "2025-11-17"])
         for key, row in stored.items():
-            self.assertEqual(self.db.tables["kurs_taeglich"][key], row)
+            self.assertEqual(self.db.tables["price_daily"][key], row)
 
     def test_live_rows_are_kept_next_to_backfilled_ones(self):
         live = (D(2025, 11, 11), "GME", "massive", None, None, None, Decimal("19"), None, None,
                 None, "t", 0)
-        self.db.tables["kurs_taeglich"][(D(2025, 11, 11), "GME", "MASSIVE")] = live
+        self.db.tables["price_daily"][(D(2025, 11, 11), "GME", "MASSIVE")] = live
         self.assertEqual(self.run_main("--from", "2025-11-11", "--to", "2025-11-11"), 0)
-        self.assertEqual(self.db.tables["kurs_taeglich"][(D(2025, 11, 11), "GME", "MASSIVE")], live)
-        self.assertIn((D(2025, 11, 11), "GME", "MASSIVE_BACKFILL"), self.db.tables["kurs_taeglich"])
+        self.assertEqual(self.db.tables["price_daily"][(D(2025, 11, 11), "GME", "MASSIVE")], live)
+        self.assertIn((D(2025, 11, 11), "GME", "MASSIVE_BACKFILL"), self.db.tables["price_daily"])
 
     def test_massive_error_is_reported(self):
         self.http.route("/stocks/v1/splits", lambda u, p: FakeResponse(403, {}))
         self.assertEqual(self.run_main("--from", "2025-11-11", "--to", "2025-11-12"), 1)
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
-        self.assertIn("Kurs-Backfill fehlgeschlagen", text)
-        self.assertEqual(self.db.runs[-1]["status"], "fehler")
+        self.assertIn("Price backfill failed", text)
+        self.assertEqual(self.db.runs[-1]["status"], "failed")
 
 
 # --------------------------------------------------------------------------
@@ -224,19 +224,19 @@ class BackfillKurseTest(unittest.TestCase):
 
 def add_mcap_handlers(db):
     bm = backfill_mcap
-    db.handle(bm.EDGAR_CIKS_SQL, lambda d, p: [(c,) for c in {r[0] for r in d.rows("edgar_aktien")}])
-    db.handle(bm.EDGAR_ROWS_SQL, lambda d, p: [r[:6] for r in d.rows("edgar_aktien")])
+    db.handle(bm.EDGAR_CIKS_SQL, lambda d, p: [(c,) for c in {r[0] for r in d.rows("edgar_shares")}])
+    db.handle(bm.EDGAR_ROWS_SQL, lambda d, p: [r[:6] for r in d.rows("edgar_shares")])
     db.handle(bm.CLOSES_SQL, lambda d, p: [
-        (r[0], r[1], r[6]) for r in sorted(d.rows("kurs_taeglich"), key=lambda r: (r[0], r[2]))
+        (r[0], r[1], r[6]) for r in sorted(d.rows("price_daily"), key=lambda r: (r[0], r[2]))
         if p[0] <= r[0] <= p[1] and r[6] is not None])
-    db.handle(bm.MAX_KURS_DAY_SQL, lambda d, p: [(max((r[0] for r in d.rows("kurs_taeglich")),
+    db.handle(bm.MAX_PRICE_DAY_SQL, lambda d, p: [(max((r[0] for r in d.rows("price_daily")),
                                                       default=None),)])
     db.handle(bm.SPLITS_SQL, lambda d, p: [(r[0], r[2], r[4], r[5])
-                                           for r in d.rows("kapitalmassnahme") if r[1] == "split"])
+                                           for r in d.rows("corporate_action") if r[1] == "split"])
     db.handle(bm.FOREIGN_CIKS_SQL, lambda d, p: [
-        (c,) for c in {r[0] for r in d.rows("edgar_aktien") if r[6] in bm.FOREIGN_FORMS}])
+        (c,) for c in {r[0] for r in d.rows("edgar_shares") if r[6] in bm.FOREIGN_FORMS}])
     db.handle(bm.EXISTING_SQL, lambda d, p: [
-        (r[0], r[1]) for r in d.rows("mcap_rekonstruiert") if r[2] == p[0] and p[1] <= r[0] <= p[2]])
+        (r[0], r[1]) for r in d.rows("mcap_reconstructed") if r[2] == p[0] and p[1] <= r[0] <= p[2]])
 
 
 @mock.patch.dict(os.environ, ENV)
@@ -248,7 +248,7 @@ class BackfillMcapMainTest(unittest.TestCase):
         for day, gme, adr in ((D(2025, 11, 11), 20.0, 10.0), (D(2025, 11, 12), 21.0, 10.0),
                               (D(2025, 12, 2), 22.0, 10.0)):
             for ticker, close in (("GME", gme), ("ADR", adr), ("SPY", 600.0)):
-                self.db.tables["kurs_taeglich"][(day, ticker, "MASSIVE_BACKFILL")] = (
+                self.db.tables["price_daily"][(day, ticker, "MASSIVE_BACKFILL")] = (
                     day, ticker, "massive_backfill", None, None, None, Decimal(str(close)),
                     None, None, None, "t", 1)
         self.http = FakeHttp()
@@ -261,9 +261,9 @@ class BackfillMcapMainTest(unittest.TestCase):
         self.http.route("CIK0000000777", lambda u, p: FakeResponse(200, companyfacts(
             ("2025-06-30", 700_000_000, "acc-9", "2025-07-30", "20-F"))))
         patches = [
-            mock.patch.object(sammel_common.mysql.connector, "connect", side_effect=self.db.connect),
-            mock.patch.object(marktquellen.requests, "get", side_effect=self.http.get),
-            mock.patch.object(sammel_common.requests, "post"),
+            mock.patch.object(collector_common.mysql.connector, "connect", side_effect=self.db.connect),
+            mock.patch.object(market_sources.requests, "get", side_effect=self.http.get),
+            mock.patch.object(collector_common.requests, "post"),
             mock.patch.object(backfill_mcap, "us_market_day", lambda: D(2025, 12, 3)),
         ]
         self.post = [p.start() for p in patches][2]
@@ -276,9 +276,9 @@ class BackfillMcapMainTest(unittest.TestCase):
             return backfill_mcap.main(list(argv), sleep=lambda s: None)
 
     def test_reconstructs_only_into_its_own_table(self):
-        live_before = {t: dict(self.db.tables[t]) for t in ("kurs_taeglich", "aktien_snapshot")}
+        live_before = {t: dict(self.db.tables[t]) for t in ("price_daily", "shares_snapshot")}
         self.assertEqual(self.run_main(), 0)
-        rows = {(r[0], r[1]): r for r in self.db.rows("mcap_rekonstruiert")}
+        rows = {(r[0], r[1]): r for r in self.db.rows("mcap_reconstructed")}
         self.assertEqual(set(rows), {(D(2025, 11, 11), "GME"), (D(2025, 11, 12), "GME"),
                                      (D(2025, 12, 2), "GME")})
         self.assertEqual(rows[(D(2025, 11, 11), "GME")][3:9],
@@ -288,34 +288,34 @@ class BackfillMcapMainTest(unittest.TestCase):
         self.assertEqual(rows[(D(2025, 12, 2), "GME")][3], 448_000_000)
         for t, before in live_before.items():
             self.assertEqual(self.db.tables[t], before)
-        self.assertEqual({r[0] for r in self.db.rows("edgar_aktien")}, {1326380, 777})
+        self.assertEqual({r[0] for r in self.db.rows("edgar_shares")}, {1326380, 777})
         (run,) = self.db.runs
-        self.assertEqual((run["job"], run["status"], run["zeilen"], run["datum"]),
+        self.assertEqual((run["job"], run["status"], run["rows_written"], run["collection_date"]),
                          ("backfill_mcap", "ok", 3, D(2025, 12, 2)))
         # the ADR's count comes from a 20-F: its share basis is unknown, it is skipped
-        self.assertIn("1 Ticker verworfen: ADR: 20-F/40-F (CIK 777)", run["bemerkung"])
+        self.assertIn("1 tickers discarded: ADR: 20-F/40-F (CIK 777)", run["remark"])
         self.post.assert_not_called()
 
     def test_rerun_adds_nothing_and_fetches_no_known_cik(self):
         self.assertEqual(self.run_main(), 0)
-        before = dict(self.db.tables["mcap_rekonstruiert"])
+        before = dict(self.db.tables["mcap_reconstructed"])
         calls = sum("companyfacts" in c[0] for c in self.http.calls)
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.db.tables["mcap_rekonstruiert"], before)
+        self.assertEqual(self.db.tables["mcap_reconstructed"], before)
         self.assertEqual(sum("companyfacts" in c[0] for c in self.http.calls), calls)
-        self.assertEqual(self.db.runs[-1]["zeilen"], 0)
+        self.assertEqual(self.db.runs[-1]["rows_written"], 0)
 
     def test_failed_companyfacts_is_partial(self):
         self.http.route("CIK0000000777", lambda u, p: FakeResponse(500))
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.db.runs[-1]["status"], "teilweise")
+        self.assertEqual(self.db.runs[-1]["status"], "partial")
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
-        self.assertIn("Mcap-Backfill unvollständig", text)
+        self.assertIn("Market cap backfill incomplete", text)
 
     def test_empty_price_table_fails(self):
-        self.db.tables["kurs_taeglich"].clear()
+        self.db.tables["price_daily"].clear()
         self.assertEqual(self.run_main(), 1)
-        self.assertEqual(self.db.runs[-1]["status"], "fehler")
+        self.assertEqual(self.db.runs[-1]["status"], "failed")
 
 
 if __name__ == "__main__":

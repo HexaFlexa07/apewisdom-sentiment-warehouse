@@ -1,12 +1,12 @@
 """Nightly share count / market cap snapshot from Massive's Ticker Overview.
 
-Runs from cron at 02:40 Berlin, after marktdaten.py. Massive answers one
+Runs from cron at 02:40 Berlin, after market_data.py. Massive answers one
 ticker per call at 5 calls per minute, so not every ticker is asked every
-night. The tickers of the newest collection day (daten_sammlung) are asked
+night. The tickers of the newest collection day (apewisdom_daily) are asked
 
 - daily when ANY of these holds:
   - its last known market cap is below DAILY_MCAP_LIMIT ($10B),
-  - it is volatile: over the last VOL_WINDOW trading days in kurs_taeglich the
+  - it is volatile: over the last VOL_WINDOW trading days in price_daily the
     annualized close-to-close volatility is above VOL_LIMIT (60%), or one day
     moved by BIG_MOVE (10%) or more (closes are corrected for splits),
   - it was listed less than NEW_LISTING_DAYS ago (Ticker Overview list_date:
@@ -26,11 +26,11 @@ shared pacing (5/min across processes), and the run stops before RUN_END
 (06:30 Berlin; at most MAX_RUN_HOURS for a manual run); tickers not reached
 carry over to the next night. On days with many tickers the daily class may
 therefore only be refreshed every 2nd day. One row per ticker and day goes into
-aktien_snapshot (plain INSERT, never updated); Date is the US date of the
-fetch, matching that evening's kurs_taeglich row. A ticker without shares
+shares_snapshot (plain INSERT, never updated); Date is the US date of the
+fetch, matching that evening's price_daily row. A ticker without shares
 (ETF) is stored with empty values and is not an error.
 
-The run is logged to sammel_lauf (job 'aktien'). Telegram only when the run
+The run is logged to collector_run (job 'shares'). Telegram only when the run
 failed, or was partial: tickers failed, a never-asked ticker was not reached
 before the deadline, or a ticker not reached has gone unfetched for more than
 STALE_FACTOR (2) times its class interval (daily: more than 2 days, others:
@@ -49,20 +49,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from dotenv import load_dotenv
 
-from marktquellen import (
-    BERLIN,
-    DeadlineReached,
-    MassiveClient,
-    MassivePacer,
-    fetch_column,
-    insert_new,
-    parse_day,
-    ticker_key,
-    to_decimal,
-    to_int,
-    us_market_day,
-)
-from sammel_common import (
+from collector_common import (
     DB_RETRY_DELAYS,
     TICKER_MAX,
     close_quietly,
@@ -77,10 +64,23 @@ from sammel_common import (
     short_reason,
     utc_now,
 )
+from market_sources import (
+    BERLIN,
+    DeadlineReached,
+    MassiveClient,
+    MassivePacer,
+    fetch_column,
+    insert_new,
+    parse_day,
+    ticker_key,
+    to_decimal,
+    to_int,
+    us_market_day,
+)
 
 # ---- rotation thresholds -------------------------------------------------
 DAILY_MCAP_LIMIT = 10_000_000_000   # $: below this market cap, asked daily
-VOL_WINDOW = 20                     # trading days of kurs_taeglich for the volatility test
+VOL_WINDOW = 20                     # trading days of price_daily for the volatility test
 VOL_LIMIT = 0.60                    # annualized realized volatility above this: daily
 BIG_MOVE = 0.10                     # any day-to-day close move of 10% or more: daily
 VOL_MIN_RETURNS = 5                 # fewer day returns: no volatility estimate
@@ -94,37 +94,37 @@ MAX_RUN_HOURS = 4                   # cap for a manual run started at another ti
 FLUSH_EVERY = 20                    # snapshot rows per database transaction
 MAX_FAILURES_IN_A_ROW = 5           # then Massive is taken to be down: stop
 
-JOB = "aktien"
-QUELLE = "massive"
+JOB = "shares"
+SOURCE = "massive"
 
 # Massive ticker types of company shares: only these are expected to have a
 # share count (ETF, ETN, FUND, WARRANT, ... are not).
 COMPANY_TYPES = frozenset({"CS", "ADRC", "ADRP", "ADRR", "OS", "GDR", "NYRS", "PFD"})
 
-LAST_DAY_SQL = "SELECT MAX(Date) FROM daten_sammlung WHERE Date <= %s"
-DAY_TICKERS_SQL = "SELECT Ticker FROM daten_sammlung WHERE Date = %s ORDER BY Rang, Ticker"
-LAST_FETCH_SQL = """SELECT s.Ticker, s.Date, s.typ FROM aktien_snapshot s
-    JOIN (SELECT Ticker, MAX(Date) AS d FROM aktien_snapshot WHERE quelle = 'massive'
+LAST_DAY_SQL = "SELECT MAX(Date) FROM apewisdom_daily WHERE Date <= %s"
+DAY_TICKERS_SQL = "SELECT Ticker FROM apewisdom_daily WHERE Date = %s ORDER BY `Rank`, Ticker"
+LAST_FETCH_SQL = """SELECT s.Ticker, s.Date, s.ticker_type FROM shares_snapshot s
+    JOIN (SELECT Ticker, MAX(Date) AS d FROM shares_snapshot WHERE source = 'massive'
           GROUP BY Ticker) m ON s.Ticker = m.Ticker AND s.Date = m.d
-    WHERE s.quelle = 'massive'"""
-LAST_MCAP_SQL = """SELECT s.Ticker, s.market_cap FROM aktien_snapshot s
-    JOIN (SELECT Ticker, MAX(Date) AS d FROM aktien_snapshot
-          WHERE quelle = 'massive' AND market_cap IS NOT NULL GROUP BY Ticker) m
+    WHERE s.source = 'massive'"""
+LAST_MCAP_SQL = """SELECT s.Ticker, s.market_cap FROM shares_snapshot s
+    JOIN (SELECT Ticker, MAX(Date) AS d FROM shares_snapshot
+          WHERE source = 'massive' AND market_cap IS NOT NULL GROUP BY Ticker) m
       ON s.Ticker = m.Ticker AND s.Date = m.d
-    WHERE s.quelle = 'massive'"""
-LIST_DATE_SQL = """SELECT Ticker, MAX(gelistet_seit) FROM aktien_snapshot
-    WHERE quelle = 'massive' AND gelistet_seit IS NOT NULL GROUP BY Ticker"""
-HAS_SHARES_SQL = """SELECT DISTINCT Ticker FROM aktien_snapshot
-    WHERE quelle = 'massive' AND aktien IS NOT NULL"""
-CALENDAR_SQL = """SELECT DISTINCT Date FROM kurs_taeglich WHERE Date <= %s
+    WHERE s.source = 'massive'"""
+LIST_DATE_SQL = """SELECT Ticker, MAX(list_date) FROM shares_snapshot
+    WHERE source = 'massive' AND list_date IS NOT NULL GROUP BY Ticker"""
+HAS_SHARES_SQL = """SELECT DISTINCT Ticker FROM shares_snapshot
+    WHERE source = 'massive' AND shares IS NOT NULL"""
+CALENDAR_SQL = """SELECT DISTINCT Date FROM price_daily WHERE Date <= %s
     ORDER BY Date DESC LIMIT %s"""
-CLOSES_SQL = """SELECT Date, Ticker, close_ FROM kurs_taeglich
-    WHERE Date >= %s AND Date <= %s AND close_ IS NOT NULL ORDER BY Date, quelle"""
-SPLITS_SQL = """SELECT Ticker, stichtag, split_von, split_zu FROM kapitalmassnahme
-    WHERE art = 'split' AND stichtag > %s AND stichtag <= %s"""
-INSERT_SQL = """INSERT INTO aktien_snapshot
-    (Date, Ticker, quelle, aktien, aktien_gewichtet, market_cap, gelistet_seit, typ,
-     abgerufen_utc, rekonstruiert)
+CLOSES_SQL = """SELECT Date, Ticker, close_ FROM price_daily
+    WHERE Date >= %s AND Date <= %s AND close_ IS NOT NULL ORDER BY Date, source"""
+SPLITS_SQL = """SELECT Ticker, effective_date, split_from, split_to FROM corporate_action
+    WHERE kind = 'split' AND effective_date > %s AND effective_date <= %s"""
+INSERT_SQL = """INSERT INTO shares_snapshot
+    (Date, Ticker, source, shares, shares_weighted, market_cap, list_date, ticker_type,
+     fetched_utc, reconstructed)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 
 
@@ -163,21 +163,21 @@ def volatility_flags(calendar, closes, splits):
 def daily_reasons(state, vol, day):
     """Why the ticker belongs to the daily class (empty list: it does not).
 
-    state: {'last_fetch', 'typ', 'market_cap', 'list_date', 'has_shares'}."""
+    state: {'last_fetch', 'ticker_type', 'market_cap', 'list_date', 'has_shares'}."""
     reasons = []
     if state.get("market_cap") is not None and state["market_cap"] < DAILY_MCAP_LIMIT:
         reasons.append("mcap")
     if vol is not None:
         volatility, biggest = vol
         if volatility is not None and volatility > VOL_LIMIT:
-            reasons.append("vola")
+            reasons.append("volatile")
         if biggest >= BIG_MOVE:
-            reasons.append("sprung")
+            reasons.append("big_move")
     if state.get("list_date") is not None and (day - state["list_date"]).days < NEW_LISTING_DAYS:
-        reasons.append("neu")
+        reasons.append("new_listing")
     if not state.get("has_shares") and (state.get("last_fetch") is None
-                                        or state.get("typ") in COMPANY_TYPES):
-        reasons.append("keine_aktien")
+                                        or state.get("ticker_type") in COMPANY_TYPES):
+        reasons.append("no_shares")
     return reasons
 
 
@@ -230,18 +230,18 @@ def run_deadline(start_utc):
 
 
 def snapshot_row(day, ticker, overview, fetched_utc):
-    """The aktien_snapshot row of a Ticker Overview result (None: unknown ticker)."""
+    """The shares_snapshot row of a Ticker Overview result (None: unknown ticker)."""
     o = overview or {}
     list_date = o.get("list_date")
     try:
         list_date = parse_day(list_date[:10]) if isinstance(list_date, str) else None
     except ValueError:
         list_date = None
-    typ = o.get("type")
-    typ = typ[:10] if isinstance(typ, str) else None
-    return (day, ticker, QUELLE, to_int(o.get("share_class_shares_outstanding")),
+    ticker_type = o.get("type")
+    ticker_type = ticker_type[:10] if isinstance(ticker_type, str) else None
+    return (day, ticker, SOURCE, to_int(o.get("share_class_shares_outstanding")),
             to_int(o.get("weighted_shares_outstanding")), to_decimal(o.get("market_cap"), 2),
-            list_date, typ, fetched_utc, 0)
+            list_date, ticker_type, fetched_utc, 0)
 
 
 # --------------------------------------------------------------------------
@@ -262,8 +262,8 @@ def load_inputs(day):
             return states.setdefault(ticker_key(ticker), {})
 
         cursor.execute(LAST_FETCH_SQL)
-        for ticker, last, typ in cursor.fetchall():
-            state(ticker).update(last_fetch=last, typ=typ)
+        for ticker, last, ticker_type in cursor.fetchall():
+            state(ticker).update(last_fetch=last, ticker_type=ticker_type)
         cursor.execute(LAST_MCAP_SQL)
         for ticker, mcap in cursor.fetchall():
             state(ticker)["market_cap"] = float(mcap)
@@ -280,9 +280,10 @@ def load_inputs(day):
             for when, ticker, close in cursor.fetchall():
                 closes.setdefault((when, ticker_key(ticker)), float(close))
             cursor.execute(SPLITS_SQL, (calendar[0], calendar[-1]))
-            for ticker, when, von, zu in cursor.fetchall():
-                if von and zu:
-                    splits.setdefault(ticker_key(ticker), []).append((when, float(zu) / float(von)))
+            for ticker, when, split_from, split_to in cursor.fetchall():
+                if split_from and split_to:
+                    splits.setdefault(ticker_key(ticker), []).append(
+                        (when, float(split_to) / float(split_from)))
         return tickers, states, volatility_flags(calendar, closes, splits), collection_day
     finally:
         close_quietly(db)
@@ -290,7 +291,7 @@ def load_inputs(day):
 
 def write_rows(rows, run=None):
     """Insert rows (stored keys skipped) and, at the end of the run, its
-    sammel_lauf entry, in one transaction; returns the rows inserted."""
+    collector_run entry, in one transaction; returns the rows inserted."""
     db = connect_db()
     try:
         cursor = db.cursor()
@@ -319,9 +320,9 @@ def collect(day, run, sleep, clock, deadline_utc):
         f"{counts[1]} daily class, {counts[2]} others due; deadline "
         f"{deadline_utc.astimezone(BERLIN):%H:%M} Berlin")
     if not queue:
-        note = "nichts fällig" if tickers else "keine gesammelten Ticker"
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen", "bemerkung": note})
-        return "uebersprungen", f"No ticker due on {day} ({note}).", None
+        note = "nothing due" if tickers else "no collected tickers"
+        record_run({**run, "end_utc": utc_now(), "status": "skipped", "remark": note})
+        return "skipped", f"No ticker due on {day} ({note}).", None
 
     deadline = clock() + (deadline_utc - datetime.now(timezone.utc)).total_seconds()
     client = MassiveClient(pacer=MassivePacer(sleep=sleep, clock=clock), sleep=sleep,
@@ -334,14 +335,14 @@ def collect(day, run, sleep, clock, deadline_utc):
         try:
             overview = client.ticker_overview(ticker)
         except DeadlineReached:
-            stop = "Zeitlimit"
+            stop = "time limit"
             break
         except Exception as exc:
             log(f"Ticker Overview for {ticker} failed: {short_reason(exc)}")
             failed.append(ticker)
             in_a_row += 1
             if in_a_row >= MAX_FAILURES_IN_A_ROW:
-                stop = f"{in_a_row} Fehler in Folge ({short_reason(exc, 120)})"
+                stop = f"{in_a_row} failures in a row ({short_reason(exc, 120)})"
                 break
             continue
         in_a_row = 0
@@ -358,25 +359,25 @@ def collect(day, run, sleep, clock, deadline_utc):
     left = {p: counts[p] - done[p] - sum(1 for t, q, _ in queue if q == p and t in failed_set)
             for p in counts}
     stale = [t for t, _, old in queue if old and t not in reached and t not in failed_set]
-    notes = [f"{sum(done.values())} von {len(queue)} fälligen abgerufen "
-             f"(neu {done[0]}/{counts[0]}, täglich {done[1]}/{counts[1]}, "
-             f"übrige {done[2]}/{counts[2]})"]
+    notes = [f"{sum(done.values())} of {len(queue)} due fetched "
+             f"(new {done[0]}/{counts[0]}, daily {done[1]}/{counts[1]}, "
+             f"others {done[2]}/{counts[2]})"]
     if stop:
-        notes.append(f"Abbruch: {stop}; {sum(left.values())} verschoben auf die nächste Nacht "
-                     f"(neu {left[0]}, täglich {left[1]}, übrige {left[2]})")
+        notes.append(f"stopped: {stop}; {sum(left.values())} carried over to the next night "
+                     f"(new {left[0]}, daily {left[1]}, others {left[2]})")
     if stale:
-        notes.append(f"{len(stale)} länger als {STALE_FACTOR} Intervalle nicht abgerufen: "
+        notes.append(f"{len(stale)} not fetched for more than {STALE_FACTOR} intervals: "
                      f"{', '.join(stale[:15])}")
     if failed:
-        notes.append(f"{len(failed)} fehlgeschlagen: {', '.join(failed[:15])}")
+        notes.append(f"{len(failed)} failed: {', '.join(failed[:15])}")
     partial = bool(failed) or left[0] > 0 or bool(stale)
-    status = "teilweise" if partial else "ok"
-    run.update(status=status, ende_utc=utc_now(), api_count=client.calls,
-               bemerkung="; ".join(notes))
+    status = "partial" if partial else "ok"
+    run.update(status=status, end_utc=utc_now(), api_count=client.calls,
+               remark="; ".join(notes))
     rows = pending
-    stored += retry(lambda: write_rows(rows, {**run, "zeilen": stored + len(rows)}),
+    stored += retry(lambda: write_rows(rows, {**run, "rows_written": stored + len(rows)}),
                     DB_RETRY_DELAYS, is_transient_db_error, "Database write", sleep)
-    return status, f"{stored} share snapshots stored for {day}. {'; '.join(notes)}", run["bemerkung"]
+    return status, f"{stored} share snapshots stored for {day}. {'; '.join(notes)}", run["remark"]
 
 
 def main(argv=None, sleep=time.sleep, clock=time.time):
@@ -385,20 +386,20 @@ def main(argv=None, sleep=time.sleep, clock=time.time):
     load_dotenv()
     start = datetime.now(timezone.utc)
     day = us_market_day(start)
-    run = {"job": JOB, "datum": day, "start_utc": utc_now()}
+    run = {"job": JOB, "collection_date": day, "start_utc": utc_now()}
     try:
         status, message, notes = collect(day, run, sleep, clock, run_deadline(start))
     except Exception as exc:
         traceback.print_exc()
         log("Share snapshot failed.")
-        send_telegram_msg(f"Aktien-Snapshot {day} fehlgeschlagen!\n"
-                          f"Grund: {html.escape(short_reason(exc))}", sleep)
-        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": short_reason(exc)})
+        send_telegram_msg(f"Share snapshot {day} failed!\n"
+                          f"Reason: {html.escape(short_reason(exc))}", sleep)
+        record_run({**run, "end_utc": utc_now(), "status": "failed",
+                    "remark": short_reason(exc)})
         return 1
     log(message)
-    if status == "teilweise":
-        send_telegram_msg(f"Aktien-Snapshot {day} unvollständig.\n{html.escape(notes or '')}",
+    if status == "partial":
+        send_telegram_msg(f"Share snapshot {day} incomplete.\n{html.escape(notes or '')}",
                           sleep)
     return 0
 
