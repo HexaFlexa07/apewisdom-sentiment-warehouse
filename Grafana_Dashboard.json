@@ -110,8 +110,8 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  Date AS time,\n  Mentions AS \"Anzahl\",\n  Ticker AS metric\nFROM daten_sammlung\nWHERE Ticker IN ($Ticker) AND $__timeFilter(Date)\nORDER BY Date ASC",
-          "refId": "SELECT   Date AS time,   Mentions AS \"Anzahl\",   Ticker AS metric FROM daten_sammlung WHERE Ticker IN ($Ticker) AND $__timeFilter(Date) ORDER BY Date ASC",
+          "rawSql": "SELECT\n  Date AS time,\n  Mentions AS \"Mentions\",\n  Ticker AS metric\nFROM apewisdom_daily\nWHERE Ticker IN ($Ticker) AND $__timeFilter(Date)\nORDER BY Date ASC",
+          "refId": "SELECT   Date AS time,   Mentions AS \"Mentions\",   Ticker AS metric FROM apewisdom_daily WHERE Ticker IN ($Ticker) AND $__timeFilter(Date) ORDER BY Date ASC",
           "sql": {
             "columns": [
               {
@@ -153,13 +153,13 @@
           "type": "mysql",
           "uid": "ffgas9ktjaepsd"
         },
-        "definition": "\nSELECT DISTINCT Ticker FROM daten_sammlung ORDER BY Ticker ASC",
+        "definition": "\nSELECT DISTINCT Ticker FROM apewisdom_daily ORDER BY Ticker ASC",
         "hide": 0,
         "includeAll": true,
         "multi": true,
         "name": "Ticker",
         "options": [],
-        "query": "\nSELECT DISTINCT Ticker FROM daten_sammlung ORDER BY Ticker ASC",
+        "query": "\nSELECT DISTINCT Ticker FROM apewisdom_daily ORDER BY Ticker ASC",
         "refresh": 1,
         "regex": "",
         "skipUrlSync": false,

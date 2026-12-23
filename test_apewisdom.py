@@ -14,7 +14,7 @@ import mysql.connector
 import requests
 
 import ApeWisdom
-import sammel_common
+import collector_common
 
 TOKEN = "123:secret-token"
 ENV = {"DB_PASSWORD": "pw", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "42"}
@@ -34,8 +34,8 @@ def api_response(results, count=None, pages=1):
 
 
 class FakeTable:
-    """daten_sammlung with its PRIMARY KEY (Date, Ticker) under a _ci collation,
-    plus the sammel_lauf run log (one dict per run)."""
+    """apewisdom_daily with its PRIMARY KEY (Date, Ticker) under a _ci collation,
+    plus the collector_run run log (one dict per run)."""
 
     def __init__(self):
         self.rows = {}
@@ -78,8 +78,8 @@ class FakeCursor:
         self.result = []
 
     def execute(self, sql, values):
-        if sql.startswith("INSERT INTO sammel_lauf"):
-            self.conn.pending_runs.append(dict(zip(sammel_common.RUN_FIELDS, values)))
+        if sql.startswith("INSERT INTO collector_run"):
+            self.conn.pending_runs.append(dict(zip(collector_common.RUN_FIELDS, values)))
             self.rowcount = 1
             return
         visible = {**self.conn.table.rows, **self.conn.pending}
@@ -133,7 +133,7 @@ class MainTest(unittest.TestCase):
         for c in self.get.call_args_list:
             self.assertEqual(c.kwargs["timeout"], ApeWisdom.HTTP_TIMEOUT)
         self.assertEqual(len(self.telegram_texts()), 1)
-        self.assertIn("2 Datensätze", self.telegram_texts()[0])
+        self.assertIn("2 rows", self.telegram_texts()[0])
 
     def test_exhausted_fetch_retries_notify_and_exit_nonzero(self):
         self.get.side_effect = requests.ConnectionError(
@@ -144,12 +144,12 @@ class MainTest(unittest.TestCase):
         self.assertTrue(10 * 60 <= sum(self.sleeps) <= 30 * 60)
         # Without page 1 no further page is requested.
         self.assertTrue(all(c.args[0].endswith("/page/1") for c in self.get.call_args_list))
-        # The startup check, then the failed run is logged to sammel_lauf.
+        # The startup check, then the failed run is logged to collector_run.
         self.assertEqual(self.connect.call_count, 2)
-        self.assertEqual([r["status"] for r in self.table.runs], ["fehler"])
+        self.assertEqual([r["status"] for r in self.table.runs], ["failed"])
         self.assertEqual(self.table.rows, {})
         (text,) = self.telegram_texts()
-        self.assertIn("fehlgeschlagen", text)
+        self.assertIn("failed", text)
         self.assertIn("ConnectionError", text)
         # The reason is HTML-escaped, since the message is sent with parse_mode HTML.
         self.assertIn("&lt;urllib3", text)
@@ -191,7 +191,7 @@ class MainTest(unittest.TestCase):
         self.post.assert_not_called()
         self.assertEqual(self.table.rows, stored)
         self.assertIn("already stored", self.output.getvalue())
-        self.assertEqual([r["status"] for r in self.table.runs], ["ok", "uebersprungen"])
+        self.assertEqual([r["status"] for r in self.table.runs], ["ok", "skipped"])
 
     def test_rerun_after_failed_run_fetches(self):
         self.get.side_effect = requests.ConnectionError("down")
@@ -253,7 +253,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         (row,) = self.table.rows.values()
         self.assertEqual((row[1], row[2], row[4]), (1, "AAPL", 50))
-        self.assertIn("1 Datensätze", self.telegram_texts()[0])
+        self.assertIn("1 rows", self.telegram_texts()[0])
 
     def test_insert_error_rolls_back_whole_batch(self):
         conn = FakeConnection(self.table)
@@ -272,7 +272,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.table.rows, {})
         # The only commit is the separate log entry of the failed run.
         self.assertEqual(conn.commits, 1)
-        self.assertEqual([r["status"] for r in self.table.runs], ["fehler"])
+        self.assertEqual([r["status"] for r in self.table.runs], ["failed"])
         self.assertTrue(conn.closed)
         self.assertIn("Data too long", self.telegram_texts()[0])
 
@@ -319,16 +319,16 @@ class MainTest(unittest.TestCase):
         self.assertEqual(sorted(row[1] for row in self.table.rows.values()), [1, 2, 3, 4, 5])
         for c in self.get.call_args_list:
             self.assertEqual(c.kwargs["timeout"], ApeWisdom.HTTP_TIMEOUT)
-            self.assertEqual(c.kwargs["headers"]["User-Agent"], sammel_common.USER_AGENT)
+            self.assertEqual(c.kwargs["headers"]["User-Agent"], collector_common.USER_AGENT)
         (run,) = self.table.runs
-        self.assertEqual((run["job"], run["datum"], run["status"]), ("apewisdom", date.today(), "ok"))
-        self.assertEqual((run["api_count"], run["api_pages"], run["seiten_ok"], run["zeilen"]),
+        self.assertEqual((run["job"], run["collection_date"], run["status"]), ("apewisdom", date.today(), "ok"))
+        self.assertEqual((run["api_count"], run["api_pages"], run["pages_ok"], run["rows_written"]),
                          (5, 3, 3, 5))
-        self.assertIsNone(run["bemerkung"])
-        self.assertLessEqual(run["start_utc"], run["ende_utc"])
+        self.assertIsNone(run["remark"])
+        self.assertLessEqual(run["start_utc"], run["end_utc"])
         (text,) = self.telegram_texts()
-        self.assertIn("Update durchgeführt: 5 Datensätze", text)
-        self.assertIn("3/3 Seiten, count 5", text)
+        self.assertIn("Update done: 5 rows", text)
+        self.assertIn("3/3 pages, count 5", text)
 
     def test_empty_following_page_ends_the_crawl(self):
         # The list shrank during the crawl: page 2 is empty, page 3 is not requested.
@@ -336,9 +336,9 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.requested_pages(), [1, 2])
         (run,) = self.table.runs
-        self.assertEqual((run["status"], run["seiten_ok"], run["zeilen"]), ("ok", 1, 1))
-        self.assertIn("Seite 2 leer", run["bemerkung"])
-        self.assertIn("count 201, gespeichert 1", run["bemerkung"])
+        self.assertEqual((run["status"], run["pages_ok"], run["rows_written"]), ("ok", 1, 1))
+        self.assertIn("page 2 empty", run["remark"])
+        self.assertIn("count 201, stored 1", run["remark"])
 
     def test_failed_later_page_stores_the_rest_marks_partial_and_warns(self):
         self.serve_pages({1: [[api_result("AAPL", 1)]],
@@ -351,13 +351,13 @@ class MainTest(unittest.TestCase):
                                        ApeWisdom.PAGE_PAUSE])
         self.assertEqual(sorted(row[2] for row in self.table.rows.values()), ["AAPL", "AMC"])
         (run,) = self.table.runs
-        self.assertEqual((run["status"], run["seiten_ok"], run["api_pages"], run["zeilen"]),
-                         ("teilweise", 2, 3, 2))
-        self.assertIn("Seiten fehlen: 2", run["bemerkung"])
+        self.assertEqual((run["status"], run["pages_ok"], run["api_pages"], run["rows_written"]),
+                         ("partial", 2, 3, 2))
+        self.assertIn("pages missing: 2", run["remark"])
         (text,) = self.telegram_texts()
-        self.assertIn("unvollständig", text)
-        self.assertIn("Seiten fehlen: 2", text)
-        self.assertIn("2/3 Seiten, count 201", text)
+        self.assertIn("incomplete", text)
+        self.assertIn("pages missing: 2", text)
+        self.assertIn("2/3 pages, count 201", text)
 
     def test_later_page_recovers_within_its_retry(self):
         self.serve_pages({1: [[api_result("AAPL", 1)]],
@@ -374,7 +374,7 @@ class MainTest(unittest.TestCase):
                          count=2, total_pages=2)
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(len(self.table.rows), 1)
-        self.assertEqual(self.table.runs[0]["status"], "teilweise")
+        self.assertEqual(self.table.runs[0]["status"], "partial")
 
     def test_duplicate_across_page_boundary_keeps_first(self):
         # Ranks shifted between two requests: MSFT appears on both pages.
@@ -386,8 +386,8 @@ class MainTest(unittest.TestCase):
         msft = self.table.rows[(date.today(), "msft")]
         self.assertEqual((msft[1], msft[4]), (2, 50))
         (run,) = self.table.runs
-        self.assertEqual((run["status"], run["zeilen"]), ("ok", 3))
-        self.assertIn("count 4, gespeichert 3", run["bemerkung"])
+        self.assertEqual((run["status"], run["rows_written"]), ("ok", 3))
+        self.assertIn("count 4, stored 3", run["remark"])
 
     def test_missing_page_count_stores_page_one_as_partial(self):
         resp = mock.Mock()
@@ -397,8 +397,8 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.requested_pages(), [1])
         (run,) = self.table.runs
         self.assertEqual((run["status"], run["api_pages"], run["api_count"]),
-                         ("teilweise", None, None))
-        self.assertIn("1/? Seiten, count ?", self.telegram_texts()[0])
+                         ("partial", None, None))
+        self.assertIn("1/? pages, count ?", self.telegram_texts()[0])
 
     def test_page_count_is_capped(self):
         self.serve_pages({n: [[api_result(f"T{n}", n)]] for n in range(1, 6)},
@@ -407,8 +407,8 @@ class MainTest(unittest.TestCase):
             self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.requested_pages(), [1, 2, 3])
         (run,) = self.table.runs
-        self.assertEqual((run["status"], run["seiten_ok"]), ("teilweise", 3))
-        self.assertIn("nur 3 abgerufen", run["bemerkung"])
+        self.assertEqual((run["status"], run["pages_ok"]), ("partial", 3))
+        self.assertIn("only 3 fetched", run["remark"])
 
     def test_long_name_is_truncated_and_stored(self):
         long_name = {**api_result("LONG", 2), "name": "N" * 150}
@@ -417,8 +417,8 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.table.rows[(date.today(), "long")][3], "N" * 100)
         (run,) = self.table.runs
-        self.assertEqual((run["status"], run["zeilen"]), ("ok", 2))
-        self.assertIn("Update durchgeführt: 2 Datensätze", self.telegram_texts()[0])
+        self.assertEqual((run["status"], run["rows_written"]), ("ok", 2))
+        self.assertIn("Update done: 2 rows", self.telegram_texts()[0])
 
     def test_invalid_ticker_is_dropped_and_reported(self):
         self.serve_pages({1: [[api_result("AAPL", 1), api_result("", 2)]],
@@ -428,11 +428,11 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(sorted(row[2] for row in self.table.rows.values()), ["AAPL", "TSLA"])
         (run,) = self.table.runs
-        self.assertEqual((run["status"], run["zeilen"]), ("teilweise", 2))
-        self.assertIn("3 ungültige Zeilen verworfen", run["bemerkung"])
-        self.assertIn("'ABCDEFGHIJK'", run["bemerkung"])
+        self.assertEqual((run["status"], run["rows_written"]), ("partial", 2))
+        self.assertIn("3 invalid rows dropped", run["remark"])
+        self.assertIn("'ABCDEFGHIJK'", run["remark"])
         (text,) = self.telegram_texts()
-        self.assertIn("unvollständig: 2 Datensätze", text)
+        self.assertIn("incomplete: 2 rows", text)
         self.assertIn("ABCDEFGHIJK", text)
 
     def test_invalid_numeric_field_is_dropped(self):
@@ -449,9 +449,9 @@ class MainTest(unittest.TestCase):
         self.assertEqual(set(rows), {"AAPL", "NEW"})
         self.assertIsNone(rows["NEW"][7])
         (run,) = self.table.runs
-        self.assertEqual(run["status"], "teilweise")
-        self.assertIn("5 ungültige Zeilen verworfen", run["bemerkung"])
-        self.assertIn("'STR'", run["bemerkung"])
+        self.assertEqual(run["status"], "partial")
+        self.assertIn("5 invalid rows dropped", run["remark"])
+        self.assertIn("'STR'", run["remark"])
         self.assertIn("BOOL", self.telegram_texts()[0])
 
     def test_unexpected_validation_error_drops_only_that_row(self):
@@ -465,17 +465,17 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(sorted(row[2] for row in self.table.rows.values()), ["AAPL", "TSLA"])
         (run,) = self.table.runs
-        self.assertEqual((run["status"], run["zeilen"]), ("teilweise", 2))
-        self.assertIn("1 ungültige Zeilen verworfen: 'ODD'", run["bemerkung"])
+        self.assertEqual((run["status"], run["rows_written"]), ("partial", 2))
+        self.assertIn("1 invalid rows dropped: 'ODD'", run["remark"])
         (text,) = self.telegram_texts()
-        self.assertIn("unvollständig: 2 Datensätze", text)
+        self.assertIn("incomplete: 2 rows", text)
         self.assertIn("ODD", text)
 
     def test_no_valid_result_fails_the_run(self):
         self.get.return_value = api_response([api_result("ABCDEFGHIJK", 1)])
         self.assertEqual(self.run_main(), 1)
         self.assertEqual(self.table.rows, {})
-        self.assertEqual([r["status"] for r in self.table.runs], ["fehler"])
+        self.assertEqual([r["status"] for r in self.table.runs], ["failed"])
         self.assertIn("no valid results", self.telegram_texts()[0])
 
     def test_missing_run_log_table_does_not_cost_the_day(self):
@@ -483,31 +483,31 @@ class MainTest(unittest.TestCase):
         real_execute = FakeCursor.execute
 
         def no_run_table(cursor, sql, values):
-            if sql.startswith("INSERT INTO sammel_lauf"):
+            if sql.startswith("INSERT INTO collector_run"):
                 raise mysql.connector.errors.ProgrammingError(
-                    msg="Table 'apewisdom_database.sammel_lauf' doesn't exist", errno=1146)
+                    msg="Table 'apewisdom_database.collector_run' doesn't exist", errno=1146)
             real_execute(cursor, sql, values)
 
         with mock.patch.object(FakeCursor, "execute", no_run_table):
             self.assertEqual(self.run_main(), 0)
         self.assertEqual(len(self.table.rows), 1)
         (text,) = self.telegram_texts()
-        self.assertIn("1 Datensätze", text)
-        self.assertIn("sammel_lauf", text)
+        self.assertIn("1 rows", text)
+        self.assertIn("collector_run", text)
 
     def test_other_run_log_error_fails_the_run(self):
         self.get.return_value = api_response([api_result("AAPL", 1)])
         real_execute = FakeCursor.execute
 
         def bad_run_row(cursor, sql, values):
-            if sql.startswith("INSERT INTO sammel_lauf"):
+            if sql.startswith("INSERT INTO collector_run"):
                 raise mysql.connector.errors.DataError(msg="Data truncated", errno=1265)
             real_execute(cursor, sql, values)
 
         with mock.patch.object(FakeCursor, "execute", bad_run_row):
             self.assertEqual(self.run_main(), 1)
         self.assertEqual(self.table.rows, {})
-        self.assertIn("fehlgeschlagen", self.telegram_texts()[0])
+        self.assertIn("failed", self.telegram_texts()[0])
 
 
 class ConnectDbTest(unittest.TestCase):

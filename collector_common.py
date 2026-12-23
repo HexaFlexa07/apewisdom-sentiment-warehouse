@@ -1,8 +1,8 @@
-"""Helpers shared by the collectors (ApeWisdom.py, leihe.py, marktdaten.py, aktien.py,
+"""Helpers shared by the collectors (ApeWisdom.py, borrow.py, market_data.py, shares.py,
 finra.py and the backfills).
 
 Logging, retry with backoff, the database connection and the Telegram
-notification. Every collector run is also logged to the sammel_lauf table
+notification. Every collector run is also logged to the collector_run table
 through insert_run().
 """
 
@@ -33,17 +33,17 @@ TRANSIENT_DB_ERRNOS = {1040, 1205, 1213, 2002, 2003, 2005, 2006, 2013, 2055}
 # A duplicate primary key on a plain INSERT: the row was stored already.
 DUPLICATE_KEY_ERRNO = 1062
 
-# Column size of Ticker (varchar(10)) in daten_sammlung and leihe_snapshot.
+# Column size of Ticker (varchar(10)) in apewisdom_daily and borrow_snapshot.
 TICKER_MAX = 10
 
 # One row per run of a collector job (also failed and skipped runs), times in UTC.
-RUN_INSERT_SQL = """INSERT INTO sammel_lauf
-    (job, datum, start_utc, ende_utc, status, api_count, api_pages, seiten_ok,
-     zeilen, quelle_stand, bemerkung)
+RUN_INSERT_SQL = """INSERT INTO collector_run
+    (job, collection_date, start_utc, end_utc, status, api_count, api_pages, pages_ok,
+     rows_written, source_timestamp, remark)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-RUN_FIELDS = ("job", "datum", "start_utc", "ende_utc", "status", "api_count", "api_pages",
-              "seiten_ok", "zeilen", "quelle_stand", "bemerkung")
-BEMERKUNG_MAX = 300
+RUN_FIELDS = ("job", "collection_date", "start_utc", "end_utc", "status", "api_count",
+              "api_pages", "pages_ok", "rows_written", "source_timestamp", "remark")
+REMARK_MAX = 300
 
 
 def log(message):
@@ -117,16 +117,16 @@ def rollback_quietly(db):
 
 
 def run_values(run):
-    """The sammel_lauf INSERT parameters for a run dict (missing fields are NULL)."""
+    """The collector_run INSERT parameters for a run dict (missing fields are NULL)."""
     values = [run.get(field) for field in RUN_FIELDS]
-    bemerkung = values[-1]
-    if bemerkung and len(bemerkung) > BEMERKUNG_MAX:
-        values[-1] = bemerkung[:BEMERKUNG_MAX - 3] + "..."
+    remark = values[-1]
+    if remark and len(remark) > REMARK_MAX:
+        values[-1] = remark[:REMARK_MAX - 3] + "..."
     return tuple(values)
 
 
 def insert_run(cursor, run):
-    """Add the run to sammel_lauf within the caller's transaction."""
+    """Add the run to collector_run within the caller's transaction."""
     cursor.execute(RUN_INSERT_SQL, run_values(run))
 
 
@@ -139,7 +139,7 @@ def record_run(run):
     try:
         db = connect_db()
     except Exception as exc:
-        log(f"Run log (sammel_lauf) not written: {short_reason(exc)}")
+        log(f"Run log (collector_run) not written: {short_reason(exc)}")
         return False
     try:
         insert_run(db.cursor(), run)
@@ -147,7 +147,7 @@ def record_run(run):
         return True
     except Exception as exc:
         rollback_quietly(db)
-        log(f"Run log (sammel_lauf) not written: {short_reason(exc)}")
+        log(f"Run log (collector_run) not written: {short_reason(exc)}")
         return False
     finally:
         close_quietly(db)

@@ -3,8 +3,8 @@ is the Pi doing.
 
 The expected runs follow the crontab of the README (Berlin time). A run is
 missing when the latest scheduled start whose grace period has passed has no
-sammel_lauf row of that job starting after it. The grace period covers the
-job's own retries and waits (e.g. aktien.py may run until 06:30). Jobs that
+collector_run row of that job starting after it. The grace period covers the
+job's own retries and waits (e.g. shares.py may run until 06:30). Jobs that
 are running right now are never reported missing.
 """
 
@@ -31,9 +31,8 @@ EARLY_TOLERANCE = timedelta(minutes=65)
 # Highlight levels in the UI.
 OK, INFO, WARN, ERROR = "ok", "info", "warn", "error"
 
-STATUS_LEVEL = {"ok": OK, "uebersprungen": INFO, "teilweise": WARN, "fehler": ERROR}
-STATUS_TEXT = {"ok": "ok", "uebersprungen": "übersprungen", "teilweise": "teilweise",
-               "fehler": "Fehler"}
+STATUS_LEVEL = {"ok": OK, "skipped": INFO, "partial": WARN, "failed": ERROR}
+STATUS_TEXT = {"ok": "ok", "skipped": "skipped", "partial": "partial", "failed": "failed"}
 
 TEMP_WARN, TEMP_ERROR = 70.0, 80.0
 DISK_WARN, DISK_ERROR = 0.85, 0.95
@@ -47,7 +46,7 @@ BACKUP_GRACE = timedelta(minutes=30)
 
 @dataclass(frozen=True)
 class Expectation:
-    """A sammel_lauf job that cron starts at fixed Berlin times."""
+    """A collector_run job that cron starts at fixed Berlin times."""
     job: str
     label: str
     times: tuple       # cron start times (Berlin)
@@ -56,24 +55,24 @@ class Expectation:
 
 
 EXPECTATIONS = (
-    Expectation("finra", "FINRA-Shortdaten", (dtime(2, 20),), timedelta(minutes=90), "finra"),
-    Expectation("kurse", "Kurse", (dtime(2, 30),), timedelta(minutes=60), "marktdaten"),
-    Expectation("aktien", "Aktienanzahl", (dtime(2, 40),),
-                timedelta(hours=4, minutes=20), "aktien"),  # runs until 06:30 at most
+    Expectation("finra", "FINRA short data", (dtime(2, 20),), timedelta(minutes=90), "finra"),
+    Expectation("prices", "Prices", (dtime(2, 30),), timedelta(minutes=60), "market_data"),
+    Expectation("shares", "Share counts", (dtime(2, 40),),
+                timedelta(hours=4, minutes=20), "shares"),  # runs until 06:30 at most
     Expectation("apewisdom", "ApeWisdom", (dtime(16, 0), dtime(18, 0)),
                 timedelta(minutes=45), "apewisdom"),
-    Expectation("leihe_1605", "Leihdaten 16:05", (dtime(16, 5),), timedelta(minutes=60),
-                "leihe_1605"),
-    Expectation("leihe_2145", "Leihdaten 21:45", (dtime(21, 45),), timedelta(minutes=60),
-                "leihe_2145"),
+    Expectation("borrow_1605", "Borrow data 16:05", (dtime(16, 5),), timedelta(minutes=60),
+                "borrow_1605"),
+    Expectation("borrow_2145", "Borrow data 21:45", (dtime(21, 45),), timedelta(minutes=60),
+                "borrow_2145"),
 )
 # Logged by a scheduled script, but not on a fixed rhythm (EDGAR writes a row
 # only when an index day is due): shown, never reported missing.
-UNSCHEDULED = (("edgar", "EDGAR", "marktdaten"),)
+UNSCHEDULED = (("edgar", "EDGAR", "market_data"),)
 
 
 def berlin(dt_utc_naive):
-    """A naive UTC datetime (as stored in sammel_lauf) in Berlin time."""
+    """A naive UTC datetime (as stored in collector_run) in Berlin time."""
     if dt_utc_naive is None:
         return None
     return dt_utc_naive.replace(tzinfo=timezone.utc).astimezone(BERLIN)
@@ -95,7 +94,7 @@ def due_start(expectation, now):
 def job_state(expectation, runs, now, running=False):
     """The status card of one expected job.
 
-    runs: this job's sammel_lauf rows as dicts, newest first (start_utc naive UTC).
+    runs: this job's collector_run rows as dicts, newest first (start_utc naive UTC).
     """
     latest = runs[0] if runs else None
     due = due_start(expectation, now)
@@ -107,51 +106,52 @@ def job_state(expectation, runs, now, running=False):
     if missing:
         level = ERROR
     if running:
-        hint = "läuft gerade"
+        hint = "running now"
     elif missing:
-        hint = f"Lauf von {due:%d.%m. %H:%M} fehlt"
+        hint = f"run of {due:%Y-%m-%d %H:%M} missing"
     else:
         hint = None
     return {"job": expectation.job, "label": expectation.label,
-            "knopf": expectation.cockpit_job, "laeuft": running,
-            "fehlt": missing, "erwartet_seit": due.isoformat(), "stufe": level,
-            "hinweis": hint, "letzter": run_view(latest)}
+            "button": expectation.cockpit_job, "running": running,
+            "missing": missing, "expected_since": due.isoformat(), "level": level,
+            "hint": hint, "latest": run_view(latest)}
 
 
 def unscheduled_state(job, label, button, runs, running=False):
     latest = runs[0] if runs else None
-    return {"job": job, "label": label, "knopf": button, "laeuft": running, "fehlt": False,
-            "erwartet_seit": None,
-            "stufe": STATUS_LEVEL.get(latest["status"], INFO) if latest else INFO,
-            "hinweis": "läuft gerade" if running else "kein fester Takt",
-            "letzter": run_view(latest)}
+    return {"job": job, "label": label, "button": button, "running": running, "missing": False,
+            "expected_since": None,
+            "level": STATUS_LEVEL.get(latest["status"], INFO) if latest else INFO,
+            "hint": "running now" if running else "no fixed schedule",
+            "latest": run_view(latest)}
 
 
 def run_view(run):
     if not run:
         return None
-    start, end = berlin(run.get("start_utc")), berlin(run.get("ende_utc"))
+    start, end = berlin(run.get("start_utc")), berlin(run.get("end_utc"))
     return {
         "id": run.get("id"),
         "job": run.get("job"),
-        "datum": run["datum"].isoformat() if run.get("datum") else None,
+        "collection_date": (run["collection_date"].isoformat()
+                            if run.get("collection_date") else None),
         "start": start.isoformat() if start else None,
-        "ende": end.isoformat() if end else None,
-        "dauer_s": int((end - start).total_seconds()) if start and end else None,
+        "end": end.isoformat() if end else None,
+        "duration_s": int((end - start).total_seconds()) if start and end else None,
         "status": run.get("status"),
         "status_text": STATUS_TEXT.get(run.get("status"), run.get("status")),
-        "stufe": STATUS_LEVEL.get(run.get("status"), INFO),
-        "zeilen": run.get("zeilen"),
-        "seiten": (f"{run['seiten_ok']}/{run['api_pages']}"
-                   if run.get("seiten_ok") is not None and run.get("api_pages") else None),
-        "bemerkung": run.get("bemerkung"),
+        "level": STATUS_LEVEL.get(run.get("status"), INFO),
+        "rows_written": run.get("rows_written"),
+        "pages": (f"{run['pages_ok']}/{run['api_pages']}"
+                   if run.get("pages_ok") is not None and run.get("api_pages") else None),
+        "remark": run.get("remark"),
     }
 
 
 def jobs_status(runs_by_job, now, running_buttons=()):
     """Cards for every expected and unscheduled job.
 
-    runs_by_job: {sammel_lauf job: [rows newest first]};
+    runs_by_job: {collector_run job: [rows newest first]};
     running_buttons: ids of the cockpit jobs that are running now.
     """
     cards = [job_state(e, runs_by_job.get(e.job, []), now, e.cockpit_job in running_buttons)
@@ -188,21 +188,21 @@ def backup_state(names_and_sizes, now, running=False):
     if now < datetime.combine(now.date(), BACKUP_TIME, tzinfo=BERLIN) + BACKUP_GRACE:
         expected -= timedelta(days=1)
     newest = latest_backup(names_and_sizes)
-    card = {"job": "backup", "label": "Backup", "knopf": "backup", "laeuft": running,
-            "erwartet": expected.isoformat(), "datei": None, "datum": None, "groesse": None,
-            "fehlt": False, "stufe": OK, "hinweis": None}
+    card = {"job": "backup", "label": "Backup", "button": "backup", "running": running,
+            "expected": expected.isoformat(), "file": None, "date": None, "size": None,
+            "missing": False, "level": OK, "hint": None}
     if newest:
         name, day, size = newest
-        card.update(datei=name, datum=day.isoformat(), groesse=size)
+        card.update(file=name, date=day.isoformat(), size=size)
     if running:
-        card.update(stufe=INFO, hinweis="läuft gerade")
+        card.update(level=INFO, hint="running now")
     elif not newest or newest[1] < expected:
-        card.update(fehlt=True, stufe=ERROR,
-                    hinweis=f"Backup vom {expected:%d.%m.} fehlt")
+        card.update(missing=True, level=ERROR,
+                    hint=f"backup of {expected:%Y-%m-%d} missing")
     elif newest[2] > BACKUP_LIMIT_BYTES:
-        card.update(stufe=ERROR, hinweis="größer als 50 MB: nicht an Telegram gesendet")
+        card.update(level=ERROR, hint="larger than 50 MB: not sent to Telegram")
     elif newest[2] > BACKUP_WARN_BYTES:
-        card.update(stufe=WARN, hinweis="über 35 MB: bald zu groß für Telegram")
+        card.update(level=WARN, hint="over 35 MB: soon too large for Telegram")
     return card
 
 
@@ -245,8 +245,8 @@ def disk_usage(path="/"):
         usage = shutil.disk_usage(path)
     except OSError:
         return None
-    return {"pfad": path, "gesamt": usage.total, "belegt": usage.used, "frei": usage.free,
-            "anteil": usage.used / usage.total if usage.total else None}
+    return {"path": path, "total": usage.total, "used": usage.used, "free": usage.free,
+            "fraction": usage.used / usage.total if usage.total else None}
 
 
 def system_status():
@@ -257,13 +257,13 @@ def system_status():
     except OSError:
         load = None
     return {
-        "temperatur": temp, "temperatur_stufe": level(temp, TEMP_WARN, TEMP_ERROR),
-        "laufzeit_s": uptime_seconds(),
-        "last": [round(x, 2) for x in load] if load else None,
-        "speicher": disk,
-        "speicher_stufe": level(disk["anteil"] if disk else None, DISK_WARN, DISK_ERROR),
-        "zeit": datetime.now(BERLIN).isoformat(timespec="seconds"),
-        "zeit_unix": int(time.time()),
+        "temperature": temp, "temperature_level": level(temp, TEMP_WARN, TEMP_ERROR),
+        "uptime_s": uptime_seconds(),
+        "load": [round(x, 2) for x in load] if load else None,
+        "disk": disk,
+        "disk_level": level(disk["fraction"] if disk else None, DISK_WARN, DISK_ERROR),
+        "time": datetime.now(BERLIN).isoformat(timespec="seconds"),
+        "time_unix": int(time.time()),
     }
 
 
@@ -271,18 +271,18 @@ def system_status():
 # Database part (read-only account)
 # --------------------------------------------------------------------------
 
-RECENT_RUNS_SQL = """SELECT id, job, datum, start_utc, ende_utc, status, api_count, api_pages,
-    seiten_ok, zeilen, quelle_stand, bemerkung
-    FROM sammel_lauf WHERE start_utc >= %s ORDER BY start_utc DESC, id DESC"""
-LATEST_PER_JOB_SQL = """SELECT s.id, s.job, s.datum, s.start_utc, s.ende_utc, s.status,
-    s.api_count, s.api_pages, s.seiten_ok, s.zeilen, s.quelle_stand, s.bemerkung
-    FROM sammel_lauf s
-    JOIN (SELECT job, MAX(id) AS id FROM sammel_lauf GROUP BY job) m ON m.id = s.id"""
+RECENT_RUNS_SQL = """SELECT id, job, collection_date, start_utc, end_utc, status, api_count,
+    api_pages, pages_ok, rows_written, source_timestamp, remark
+    FROM collector_run WHERE start_utc >= %s ORDER BY start_utc DESC, id DESC"""
+LATEST_PER_JOB_SQL = """SELECT s.id, s.job, s.collection_date, s.start_utc, s.end_utc, s.status,
+    s.api_count, s.api_pages, s.pages_ok, s.rows_written, s.source_timestamp, s.remark
+    FROM collector_run s
+    JOIN (SELECT job, MAX(id) AS id FROM collector_run GROUP BY job) m ON m.id = s.id"""
 DB_SIZE_SQL = """SELECT COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0)
     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"""
 
-RUN_COLUMNS = ("id", "job", "datum", "start_utc", "ende_utc", "status", "api_count",
-               "api_pages", "seiten_ok", "zeilen", "quelle_stand", "bemerkung")
+RUN_COLUMNS = ("id", "job", "collection_date", "start_utc", "end_utc", "status", "api_count",
+               "api_pages", "pages_ok", "rows_written", "source_timestamp", "remark")
 
 
 def runs_by_job(recent_rows, latest_rows):

@@ -2,7 +2,7 @@
 
 Runs from cron at 02:20 Berlin, i.e. 20:20 (or 21:20) New York time of the
 US trading day just ended. Both datasets are free, need no account and are
-for your own non-commercial use under FINRA's terms of use. One sammel_lauf
+for your own non-commercial use under FINRA's terms of use. One collector_run
 entry (job 'finra') per run.
 
 Short volume   Reg SHO daily short sale volume from FINRA's CDN, one file per
@@ -10,8 +10,8 @@ Short volume   Reg SHO daily short sale volume from FINRA's CDN, one file per
                for OTC stocks (FORFshvol). Volume of trades sold short that were
                reported to FINRA's facilities (off-exchange trades), next to
                the total volume reported there: trading data, not borrow data
-               and not short interest. Stored in finra_short_volumen for the
-               tickers collected in daten_sammlung on the same calendar day
+               and not short interest. Stored in finra_short_volume for the
+               tickers collected in apewisdom_daily on the same calendar day
                (the 16:00 Berlin collection is 10:00 New York time of that
                trading day) plus SPY and IWM. The last finished trading day
                is fetched, and missed days of the last SV_LOOKBACK_DAYS days
@@ -23,15 +23,15 @@ Short interest Consolidated short interest (exchange-listed and OTC) per
                later. Each run looks for settlement dates published within the
                last SI_LOOKBACK_DAYS days that are not stored yet, and stores
                them for every ticker collected so far plus SPY and IWM, with
-               the publication date (veroeffentlicht): analyses must not use a
+               the publication date (published): analyses must not use a
                value before that day. When a wanted ticker has no row for the
                newest published settlement date (collected for the first time
                after it was stored, or not in FINRA's file), that one file is
                downloaded again and the tickers found are added
-               (rekonstruiert = 1): at most one extra download per run.
+               (reconstructed = 1): at most one extra download per run.
 
 A weekend, a market holiday or a file not published yet is not an error (run
-status 'uebersprungen' when nothing is stored); a file still missing a few
+status 'skipped' when nothing is stored); a file still missing a few
 days after it was due is reported. Rows are written with plain INSERTs and
 never updated; a stored key is skipped. Telegram only for failed or partial
 runs; the exit status is non-zero when the run failed.
@@ -56,16 +56,7 @@ from functools import lru_cache
 import requests
 from dotenv import load_dotenv
 
-from marktquellen import (
-    ALL_TICKERS_SQL,
-    DAY_TICKERS_SQL,
-    NEW_YORK,
-    fetch_column,
-    insert_new,
-    ticker_key,
-    wanted_tickers,
-)
-from sammel_common import (
+from collector_common import (
     DB_RETRY_DELAYS,
     HTTP_TIMEOUT,
     USER_AGENT,
@@ -81,6 +72,15 @@ from sammel_common import (
     send_telegram_msg,
     short_reason,
     utc_now,
+)
+from market_sources import (
+    ALL_TICKERS_SQL,
+    DAY_TICKERS_SQL,
+    NEW_YORK,
+    fetch_column,
+    insert_new,
+    ticker_key,
+    wanted_tickers,
 )
 
 JOB = "finra"
@@ -126,18 +126,19 @@ SI_FIELDS = ("settlementDate", "symbolCode", "marketClassCode", "currentShortPos
              "previousShortPositionQuantity", "averageDailyVolumeQuantity",
              "daysToCoverQuantity", "revisionFlag", "stockSplitFlag")
 
-SV_INSERT_SQL = """INSERT INTO finra_short_volumen
-    (Date, Ticker, short_volumen, short_exempt_volumen, gesamt_volumen, markt,
-     abgerufen_utc, rekonstruiert)
+SV_INSERT_SQL = """INSERT INTO finra_short_volume
+    (Date, Ticker, short_volume, short_exempt_volume, total_volume, market,
+     fetched_utc, reconstructed)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"""
 SI_INSERT_SQL = """INSERT INTO finra_short_interest
-    (stichtag, Ticker, short_interest, short_interest_vorher, avg_tagesvolumen,
-     days_to_cover, markt, revidiert, split, veroeffentlicht, datei_stand_utc,
-     abgerufen_utc, rekonstruiert)
+    (settlement_date, Ticker, short_interest, short_interest_prev, avg_daily_volume,
+     days_to_cover, market, revised, split, published, file_time_utc,
+     fetched_utc, reconstructed)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-SV_DAYS_STORED_SQL = "SELECT DISTINCT Date FROM finra_short_volumen WHERE Date >= %s"
-SI_STORED_SQL = "SELECT DISTINCT stichtag FROM finra_short_interest WHERE stichtag >= %s"
-SI_TICKERS_SQL = "SELECT Ticker FROM finra_short_interest WHERE stichtag = %s"
+SV_DAYS_STORED_SQL = "SELECT DISTINCT Date FROM finra_short_volume WHERE Date >= %s"
+SI_STORED_SQL = ("SELECT DISTINCT settlement_date FROM finra_short_interest "
+                 "WHERE settlement_date >= %s")
+SI_TICKERS_SQL = "SELECT Ticker FROM finra_short_interest WHERE settlement_date = %s"
 
 SV_DECIMAL = Decimal("0.000001")
 DAYS_TO_COVER_DECIMAL = Decimal("0.01")
@@ -397,11 +398,11 @@ def parse_short_interest(text, settlement):
             continue
         rows[key] = {
             "short_interest": current,
-            "vorher": parse_int(value["previousShortPositionQuantity"]),
-            "avg_volumen": parse_int(value["averageDailyVolumeQuantity"]),
+            "prev": parse_int(value["previousShortPositionQuantity"]),
+            "avg_volume": parse_int(value["averageDailyVolumeQuantity"]),
             "days_to_cover": parse_days_to_cover(value["daysToCoverQuantity"]),
-            "markt": value["marketClassCode"] or None,
-            "revidiert": int(value["revisionFlag"].upper() == "R"),
+            "market": value["marketClassCode"] or None,
+            "revised": int(value["revisionFlag"].upper() == "R"),
             "split": int(value["stockSplitFlag"].upper() == "S"),
         }
     if not rows:
@@ -450,7 +451,7 @@ class FinraClient:
     def short_volume(self, day):
         """{file_key: (short, exempt, total, market)} of both files of the day
         and the newest file time; None while a file is not published."""
-        rows, stand = {}, None
+        rows, newest = {}, None
         for name in SHORT_VOLUME_FILES:
             url = SHORT_VOLUME_URL.format(file=name, ymd=day.strftime("%Y%m%d"))
             result = self.get(url, lambda r: (parse_short_volume(
@@ -460,9 +461,9 @@ class FinraClient:
                 return None
             for key, value in result[0].items():
                 rows.setdefault(key, value)
-            if result[1] and (stand is None or result[1] > stand):
-                stand = result[1]
-        return rows, stand
+            if result[1] and (newest is None or result[1] > newest):
+                newest = result[1]
+        return rows, newest
 
     def short_interest(self, settlement):
         """({file_key: record}, file time) of the settlement date, None while
@@ -495,7 +496,7 @@ def match_rows(file_rows, wanted, joined_classes=False):
             joined = key.replace(".", "")
             candidate = file_rows.get(joined)
             if (candidate is not None and joined not in wanted
-                    and candidate["markt"] in CLASS_SUFFIX_MARKETS):
+                    and candidate["market"] in CLASS_SUFFIX_MARKETS):
                 record = candidate
         if record is None:
             missing.append(ticker)
@@ -504,10 +505,10 @@ def match_rows(file_rows, wanted, joined_classes=False):
     return found, missing
 
 
-def short_volume_rows(file_rows, wanted, day, fetched_utc, rekonstruiert):
-    """finra_short_volumen rows of the wanted tickers, and the tickers missing."""
+def short_volume_rows(file_rows, wanted, day, fetched_utc, reconstructed):
+    """finra_short_volume rows of the wanted tickers, and the tickers missing."""
     found, missing = match_rows(file_rows, wanted)
-    rows = [(day, ticker, short, exempt, total, market, fetched_utc, rekonstruiert)
+    rows = [(day, ticker, short, exempt, total, market, fetched_utc, reconstructed)
             for ticker, (short, exempt, total, market) in found]
     return rows, missing
 
@@ -518,7 +519,7 @@ def missing_tickers(wanted, stored):
     return {t for k, t in wanted.items() if k not in have}
 
 
-def short_interest_rows(file_rows, wanted, settlement, stand_utc, fetched_utc, rekonstruiert,
+def short_interest_rows(file_rows, wanted, settlement, file_time_utc, fetched_utc, reconstructed,
                         only=None):
     """finra_short_interest rows of the wanted tickers (with only: of those of
     them in only), and the tickers missing."""
@@ -526,14 +527,14 @@ def short_interest_rows(file_rows, wanted, settlement, stand_utc, fetched_utc, r
     if only is not None:
         found = [(ticker, r) for ticker, r in found if ticker in only]
     published = publication_date(settlement)
-    rows = [(settlement, ticker, r["short_interest"], r["vorher"], r["avg_volumen"],
-             r["days_to_cover"], r["markt"], r["revidiert"], r["split"], published,
-             stand_utc, fetched_utc, rekonstruiert)
+    rows = [(settlement, ticker, r["short_interest"], r["prev"], r["avg_volume"],
+             r["days_to_cover"], r["market"], r["revised"], r["split"], published,
+             file_time_utc, fetched_utc, reconstructed)
             for ticker, r in found]
     return rows, missing
 
 
-def stand_text(stamp):
+def file_time_text(stamp):
     return f"{stamp:%Y-%m-%d %H:%M:%S} UTC" if stamp else None
 
 
@@ -598,33 +599,33 @@ def load_inputs(cursor, target, today, newest):
 def collect_short_volume(days, target, client, sleep, batches, notes, problems):
     """Fetch the due short-volume days into batches; returns the newest file time.
 
-    A day before target is caught up afterwards and marked rekonstruiert = 1."""
-    stand = None
+    A day before target is caught up afterwards and marked reconstructed = 1."""
+    newest = None
     for day in days:
         result = client.short_volume(day)
         if result is None:
             late = len(trading_days(day + timedelta(days=1), target))
             if late > SV_LATE_DAYS:
-                problems.append(f"Short-Volumen {day} fehlt noch auf dem FINRA-CDN")
+                problems.append(f"short volume {day} still missing on FINRA's CDN")
             else:
-                notes.append(f"Short-Volumen {day} noch nicht veröffentlicht")
+                notes.append(f"short volume {day} not published yet")
             continue
-        file_rows, file_stand = result
+        file_rows, file_time = result
         collected = db_call(lambda c: fetch_column(c, DAY_TICKERS_SQL, (day,)), sleep,
                             "Database read")
         wanted = wanted_tickers(collected)
         rows, missing = short_volume_rows(file_rows, wanted, day, utc_now(),
                                           int(day != target))
         batches.append((SV_INSERT_SQL, rows))
-        note = f"Short-Volumen {day}: {len(rows)} von {len(wanted)} Tickern"
+        note = f"short volume {day}: {len(rows)} of {len(wanted)} tickers"
         if not collected:
-            note += " (keine ApeWisdom-Ticker, nur Benchmarks)"
+            note += " (no ApeWisdom tickers, benchmarks only)"
         notes.append(note)
         log(f"{note}; not in FINRA's files: {', '.join(missing[:30])}"
             f"{', ...' if len(missing) > 30 else ''}")
-        if file_stand and (stand is None or file_stand > stand):
-            stand = file_stand
-    return stand
+        if file_time and (newest is None or file_time > newest):
+            newest = file_time
+    return newest
 
 
 def collect_short_interest(settlements, refill, wanted, today, client, batches, notes,
@@ -636,32 +637,32 @@ def collect_short_interest(settlements, refill, wanted, today, client, batches, 
         result = client.short_interest(settlement)
         if result is None:
             if (today - published).days > SI_CDN_GRACE_DAYS:
-                problems.append(f"Short Interest {settlement} (veröffentlicht {published}) "
-                                "fehlt noch auf dem FINRA-CDN")
+                problems.append(f"short interest {settlement} (published {published}) "
+                                "still missing on FINRA's CDN")
             else:
-                notes.append(f"Short Interest {settlement} noch nicht auf dem CDN")
+                notes.append(f"short interest {settlement} not on the CDN yet")
             continue
-        file_rows, stand = result
-        rows, _ = short_interest_rows(file_rows, wanted, settlement, stand, utc_now(), 0)
+        file_rows, file_time = result
+        rows, _ = short_interest_rows(file_rows, wanted, settlement, file_time, utc_now(), 0)
         batches.append((SI_INSERT_SQL, rows))
-        notes.append(f"Short Interest {settlement}: {len(rows)} von {len(wanted)} Tickern")
+        notes.append(f"short interest {settlement}: {len(rows)} of {len(wanted)} tickers")
     if refill:
         settlement, missing = refill
         result = client.short_interest(settlement)
         if result is None:
-            notes.append(f"Short Interest {settlement} zum Nachladen nicht auf dem CDN")
+            notes.append(f"short interest {settlement} for the refill not on the CDN")
             return
-        file_rows, stand = result
-        rows, _ = short_interest_rows(file_rows, wanted, settlement, stand, utc_now(), 1,
+        file_rows, file_time = result
+        rows, _ = short_interest_rows(file_rows, wanted, settlement, file_time, utc_now(), 1,
                                       only=missing)
         batches.append((SI_INSERT_SQL, rows))
-        notes.append(f"Short Interest {settlement} nachgeladen: {len(rows)} von {len(missing)} "
-                     "fehlenden Tickern")
+        notes.append(f"short interest {settlement} refilled: {len(rows)} of {len(missing)} "
+                     "missing tickers")
 
 
 def collect(target, today, client, sleep):
     """Run the job; returns (status, log line, notes) and writes the run entry."""
-    run = {"job": JOB, "datum": target, "start_utc": utc_now()}
+    run = {"job": JOB, "collection_date": target, "start_utc": utc_now()}
     newest = newest_published_settlement(today)
     stored_days, stored_si, wanted, missing = db_call(
         lambda c: load_inputs(c, target, today, newest), sleep, "Database read")
@@ -669,40 +670,40 @@ def collect(target, today, client, sleep):
     settlements = due_settlements(today, stored_si)
     refill = (newest, missing) if missing and newest not in settlements else None
     if not days and not settlements and not refill:
-        note = f"Short-Volumen bis {target} und Short Interest schon gespeichert"
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen", "bemerkung": note})
-        return "uebersprungen", f"Nothing to do: {note}.", None
+        note = f"short volume up to {target} and short interest already stored"
+        record_run({**run, "end_utc": utc_now(), "status": "skipped", "remark": note})
+        return "skipped", f"Nothing to do: {note}.", None
 
     batches, notes, problems = [], [], []
-    stand = None
+    file_time = None
     try:
-        stand = collect_short_volume(days, target, client, sleep, batches, notes, problems)
+        file_time = collect_short_volume(days, target, client, sleep, batches, notes, problems)
     except Exception as exc:
         traceback.print_exc()
-        problems.append(f"Short-Volumen fehlgeschlagen: {short_reason(exc, 150)}")
+        problems.append(f"short volume failed: {short_reason(exc, 150)}")
     try:
         collect_short_interest(settlements, refill, wanted, today, client, batches, notes,
                                problems)
     except Exception as exc:
         traceback.print_exc()
-        problems.append(f"Short Interest fehlgeschlagen: {short_reason(exc, 150)}")
+        problems.append(f"short interest failed: {short_reason(exc, 150)}")
 
     rows = sum(len(r) for _, r in batches)
     if problems:
-        status = "teilweise" if rows else "fehler"
+        status = "partial" if rows else "failed"
     else:
-        status = "ok" if rows else "uebersprungen"
+        status = "ok" if rows else "skipped"
     remark = "; ".join(problems + notes)
-    run.update(status=status, quelle_stand=stand_text(stand), bemerkung=remark)
+    run.update(status=status, source_timestamp=file_time_text(file_time), remark=remark)
     if batches:
         def write(cursor):
             count = insert_batches(cursor, batches)
-            insert_run(cursor, {**run, "ende_utc": utc_now(), "zeilen": count})
+            insert_run(cursor, {**run, "end_utc": utc_now(), "rows_written": count})
             return count
         count = db_call(write, sleep, "Database write")
     else:
         count = 0
-        record_run({**run, "ende_utc": utc_now(), "zeilen": 0})
+        record_run({**run, "end_utc": utc_now(), "rows_written": 0})
     return status, f"{count} FINRA rows stored (status {status}): {remark}", remark
 
 
@@ -718,17 +719,17 @@ def main(argv=None, sleep=time.sleep):
     except Exception as exc:
         traceback.print_exc()
         log("FINRA run failed.")
-        send_telegram_msg(f"FINRA {target} fehlgeschlagen!\n"
-                          f"Grund: {html.escape(short_reason(exc))}", sleep)
-        record_run({"job": JOB, "datum": target, "start_utc": start, "ende_utc": utc_now(),
-                    "status": "fehler", "bemerkung": short_reason(exc)})
+        send_telegram_msg(f"FINRA {target} failed!\n"
+                          f"Reason: {html.escape(short_reason(exc))}", sleep)
+        record_run({"job": JOB, "collection_date": target, "start_utc": start, "end_utc": utc_now(),
+                    "status": "failed", "remark": short_reason(exc)})
         return 1
     log(message)
-    if status == "fehler":
-        send_telegram_msg(f"FINRA {target} fehlgeschlagen!\n{html.escape(notes or '')}", sleep)
+    if status == "failed":
+        send_telegram_msg(f"FINRA {target} failed!\n{html.escape(notes or '')}", sleep)
         return 1
-    if status == "teilweise":
-        send_telegram_msg(f"FINRA {target} unvollständig.\n{html.escape(notes or '')}", sleep)
+    if status == "partial":
+        send_telegram_msg(f"FINRA {target} incomplete.\n{html.escape(notes or '')}", sleep)
     return 0
 
 

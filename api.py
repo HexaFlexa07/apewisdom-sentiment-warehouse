@@ -33,7 +33,7 @@ def get_all_ticker_data(
     try:
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             sql = """
-                SELECT * FROM daten_sammlung
+                SELECT * FROM apewisdom_daily
                 WHERE Ticker = %s
                 AND Date BETWEEN %s AND %s
                 ORDER BY Date ASC
@@ -67,7 +67,7 @@ def get_ticker_range(
         with connection.cursor() as cursor:
             sql = """
                 SELECT Date, Mentions
-                FROM daten_sammlung
+                FROM apewisdom_daily
                 WHERE Ticker = %s
                 AND Date BETWEEN %s AND %s
                 ORDER BY Date ASC
@@ -88,4 +88,4 @@ def get_ticker_range(
 
 @app.get("/")
 def read_root():
-    return {"message": "API läuft"}
+    return {"message": "API is running"}

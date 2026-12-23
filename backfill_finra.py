@@ -4,14 +4,14 @@ Short volume: for every US trading day from --from (default 2025-11-11, the
 first collection day) to --to (default: the trading day before the newest
 one, which the nightly finra.py fetches), FINRA's Reg SHO daily files (CNMS
 and FORF) are filtered like the nightly job, to the tickers stored in
-daten_sammlung for that day plus SPY and IWM, into finra_short_volumen.
+apewisdom_daily for that day plus SPY and IWM, into finra_short_volume.
 
 Short interest: every settlement date published from --from to today, plus
 the last one published before --from (the value current on that day), for
 every ticker collected so far plus SPY and IWM, into finra_short_interest with
 its publication date.
 
-All rows are marked rekonstruiert = 1. FINRA's files reach back years, so
+All rows are marked reconstructed = 1. FINRA's files reach back years, so
 there is no deadline. With a pause before every request (polite pacing) the
 ~280 trading days take about 15 minutes.
 
@@ -52,14 +52,14 @@ from finra import (
     short_volume_rows,
     trading_days,
 )
-from marktquellen import ALL_TICKERS_SQL, DAY_TICKERS_SQL, fetch_column, insert_new, parse_day, \
+from collector_common import insert_run, log, record_run, send_telegram_msg, short_reason, utc_now
+from market_sources import ALL_TICKERS_SQL, DAY_TICKERS_SQL, fetch_column, insert_new, parse_day, \
     wanted_tickers
-from sammel_common import insert_run, log, record_run, send_telegram_msg, short_reason, utc_now
 
 JOB = "backfill_finra"
 FIRST_DAY = "2025-11-11"
 
-SV_DAY_STORED_SQL = "SELECT 1 FROM finra_short_volumen WHERE Date = %s LIMIT 1"
+SV_DAY_STORED_SQL = "SELECT 1 FROM finra_short_volume WHERE Date = %s LIMIT 1"
 
 
 def stored(cursor, sql, day):
@@ -126,8 +126,8 @@ def backfill_short_interest(settlements, today, client, sleep):
                 overdue.append(settlement)
             log(f"Short interest {settlement} (published {published}) not on FINRA's CDN")
             continue
-        file_rows, stand = result
-        rows, _ = short_interest_rows(file_rows, wanted, settlement, stand, utc_now(), 1,
+        file_rows, file_time = result
+        rows, _ = short_interest_rows(file_rows, wanted, settlement, file_time, utc_now(), 1,
                                       only=missing)
         count = db_call(lambda c: insert_new(c, SI_INSERT_SQL, rows)[0], sleep,
                         "Database write")
@@ -148,16 +148,16 @@ def backfill(first, last, today, client, sleep, clock=time.monotonic):
         trading_days(first, last), client, sleep, clock)
     si_dates, si_unchanged, si_rows, si_skipped, si_overdue = backfill_short_interest(
         backfill_settlements(first, today), today, client, sleep)
-    notes = [f"Short-Volumen {first}..{last}: {sv_days} Tage gespeichert, {sv_skipped} schon "
-             f"vorhanden",
-             f"Short Interest: {si_dates} Stichtage gespeichert, {si_unchanged} ohne neue "
-             f"Zeilen, {si_skipped} schon vollständig"]
+    notes = [f"short volume {first}..{last}: {sv_days} days stored, {sv_skipped} already "
+             f"there",
+             f"short interest: {si_dates} settlement dates stored, {si_unchanged} without new "
+             f"rows, {si_skipped} already complete"]
     problems = []
     if sv_missing:
-        problems.append("Short-Volumen fehlt auf dem CDN: " + ", ".join(map(str, sv_missing[:10])))
+        problems.append("short volume missing on the CDN: " + ", ".join(map(str, sv_missing[:10])))
     if si_overdue:
-        problems.append("Short Interest fehlt auf dem CDN: " + ", ".join(map(str, si_overdue)))
-    return ("teilweise" if problems else "ok"), sv_rows + si_rows, "; ".join(problems + notes)
+        problems.append("short interest missing on the CDN: " + ", ".join(map(str, si_overdue)))
+    return ("partial" if problems else "ok"), sv_rows + si_rows, "; ".join(problems + notes)
 
 
 def main(argv=None, sleep=time.sleep):
@@ -173,7 +173,7 @@ def main(argv=None, sleep=time.sleep):
     if args.first > last:
         parser.error(f"--from {args.first} is after --to {last}")
 
-    run = {"job": JOB, "datum": last, "start_utc": utc_now()}
+    run = {"job": JOB, "collection_date": last, "start_utc": utc_now()}
     try:
         status, rows, note = backfill(args.first, last, new_york_today(),
                                       FinraClient(sleep=sleep), sleep)
@@ -183,15 +183,15 @@ def main(argv=None, sleep=time.sleep):
         log("Backfill interrupted; run it again to resume." if interrupted
             else "Backfill failed; run it again to resume.")
         if not interrupted:
-            send_telegram_msg(f"FINRA-Backfill fehlgeschlagen!\n"
-                              f"Grund: {html.escape(short_reason(exc))}", sleep)
-        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": f"{args.first}..{last}: {short_reason(exc)}"})
+            send_telegram_msg(f"FINRA backfill failed!\n"
+                              f"Reason: {html.escape(short_reason(exc))}", sleep)
+        record_run({**run, "end_utc": utc_now(), "status": "failed",
+                    "remark": f"{args.first}..{last}: {short_reason(exc)}"})
         return 1
-    db_call(lambda c: insert_run(c, {**run, "ende_utc": utc_now(), "status": status,
-                                     "zeilen": rows, "bemerkung": note}), sleep)
-    if status == "teilweise":
-        send_telegram_msg(f"FINRA-Backfill unvollständig.\n{html.escape(note)}", sleep)
+    db_call(lambda c: insert_run(c, {**run, "end_utc": utc_now(), "status": status,
+                                     "rows_written": rows, "remark": note}), sleep)
+    if status == "partial":
+        send_telegram_msg(f"FINRA backfill incomplete.\n{html.escape(note)}", sleep)
     log(f"Backfill done ({status}): {rows} rows. {note}")
     return 0
 

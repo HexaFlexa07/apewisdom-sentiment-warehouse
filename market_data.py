@@ -2,22 +2,22 @@
 
 Runs from cron at 02:30 Berlin, i.e. 20:30 (or 21:30) New York time of the US
 trading day just ended; Massive publishes the free plan's day data from 20:15
-ET. Two jobs, each logged to sammel_lauf:
+ET. Two jobs, each logged to collector_run:
 
-kurse   Massive Grouped Daily (adjusted=false, include_otc=true) of the US
-        trading day, filtered to the tickers stored in daten_sammlung for the
+prices  Massive Grouped Daily (adjusted=false, include_otc=true) of the US
+        trading day, filtered to the tickers stored in apewisdom_daily for the
         same calendar day (the 16:00 Berlin collection is 10:00 New York time
-        of that trading day) plus SPY and IWM, into kurs_taeglich (quelle
+        of that trading day) plus SPY and IWM, into price_daily (source
         'massive'). Share classes are matched across spellings (BRK.B, BRK-B)
         and stored in the ApeWisdom spelling. Splits and dividends of the last
         CA_LOOKBACK_DAYS days (so late announcements are caught) for every
-        ticker ever collected go into kapitalmassnahme. An empty Grouped Daily
-        (weekend, holiday) is status 'uebersprungen', not an error.
+        ticker ever collected go into corporate_action. An empty Grouped Daily
+        (weekend, holiday) is status 'skipped', not an error.
 edgar   SEC EDGAR daily index of the previous days: for every collected
         ticker's CIK that filed a 10-Q/10-K/20-F/40-F (or an amendment), the
-        share counts from companyfacts go into edgar_aktien with their filing
+        share counts from companyfacts go into edgar_shares with their filing
         date. ticker_cik is refreshed from SEC's ticker list first. One
-        sammel_lauf entry per index day handled (these entries mark the day
+        collector_run entry per index day handled (these entries mark the day
         as done), none when no index day is due; a day whose index is not
         published yet is tried again by the next run.
 
@@ -25,8 +25,8 @@ Rows are written with plain INSERTs and never updated; a stored key is
 skipped. Telegram only for failed or partial jobs; the exit status is non-zero
 when a job failed.
 
-    python3 marktdaten.py                     # the newest US day (cron)
-    python3 marktdaten.py --date 2026-12-18   # catch up a missed day by hand
+    python3 market_data.py                     # the newest US day (cron)
+    python3 market_data.py --date 2026-12-18   # catch up a missed day by hand
 """
 
 import argparse
@@ -38,13 +38,27 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 
-from marktquellen import (
+from collector_common import (
+    DB_RETRY_DELAYS,
+    close_quietly,
+    connect_db,
+    insert_run,
+    is_transient_db_error,
+    log,
+    record_run,
+    retry,
+    rollback_quietly,
+    send_telegram_msg,
+    short_reason,
+    utc_now,
+)
+from market_sources import (
     ALL_TICKERS_SQL,
     DAY_TICKERS_SQL,
     EDGAR_INSERT_SQL,
-    KURS_DAY_STORED_SQL,
-    KURS_INSERT_SQL,
-    MASSNAHME_INSERT_SQL,
+    PRICE_DAY_STORED_SQL,
+    PRICE_INSERT_SQL,
+    CORPORATE_ACTION_INSERT_SQL,
     TICKER_CIK_INSERT_SQL,
     TICKER_CIK_SQL,
     MassiveClient,
@@ -63,23 +77,9 @@ from marktquellen import (
     us_market_day,
     wanted_tickers,
 )
-from sammel_common import (
-    DB_RETRY_DELAYS,
-    close_quietly,
-    connect_db,
-    insert_run,
-    is_transient_db_error,
-    log,
-    record_run,
-    retry,
-    rollback_quietly,
-    send_telegram_msg,
-    short_reason,
-    utc_now,
-)
 
-QUELLE = "massive"
-JOB_KURSE = "kurse"
+SOURCE = "massive"
+JOB_PRICES = "prices"
 JOB_EDGAR = "edgar"
 
 # A weekday with an empty Grouped Daily is either a holiday or data that is
@@ -94,12 +94,12 @@ CA_LOOKBACK_DAYS = 7
 EDGAR_LOOKBACK_DAYS = 7
 EDGAR_INDEX_GRACE_DAYS = 3
 
-EDGAR_DONE_SQL = """SELECT DISTINCT datum FROM sammel_lauf
-    WHERE job = 'edgar' AND status IN ('ok', 'uebersprungen') AND datum >= %s"""
+EDGAR_DONE_SQL = """SELECT DISTINCT collection_date FROM collector_run
+    WHERE job = 'edgar' AND status IN ('ok', 'skipped') AND collection_date >= %s"""
 
 
 # --------------------------------------------------------------------------
-# kurse
+# prices
 # --------------------------------------------------------------------------
 
 def load_price_inputs(day):
@@ -109,7 +109,7 @@ def load_price_inputs(day):
         cursor = db.cursor()
         collected = fetch_column(cursor, DAY_TICKERS_SQL, (day,))
         everyone = fetch_column(cursor, ALL_TICKERS_SQL)
-        cursor.execute(KURS_DAY_STORED_SQL, (day, QUELLE))
+        cursor.execute(PRICE_DAY_STORED_SQL, (day, SOURCE))
         stored = bool(cursor.fetchall())
         return collected, everyone, stored
     finally:
@@ -117,7 +117,7 @@ def load_price_inputs(day):
 
 
 def write_rows(batches, run):
-    """Insert every (sql, rows) batch and the run's sammel_lauf entry in one
+    """Insert every (sql, rows) batch and the run's collector_run entry in one
     transaction; returns the number of rows inserted (stored keys skipped)."""
     db = connect_db()
     try:
@@ -125,7 +125,7 @@ def write_rows(batches, run):
         inserted = 0
         for sql, rows in batches:
             inserted += insert_new(cursor, sql, rows)[0]
-        insert_run(cursor, {**run, "zeilen": inserted})
+        insert_run(cursor, {**run, "rows_written": inserted})
         db.commit()
         return inserted
     except BaseException:
@@ -149,32 +149,32 @@ def fetch_grouped(client, day, sleep):
     return results
 
 
-def collect_prices(day, rekonstruiert, client, sleep):
-    """Run the kurse job; returns (status, log line, notes)."""
-    run = {"job": JOB_KURSE, "datum": day, "start_utc": utc_now()}
+def collect_prices(day, reconstructed, client, sleep):
+    """Run the prices job; returns (status, log line, notes)."""
+    run = {"job": JOB_PRICES, "collection_date": day, "start_utc": utc_now()}
     collected, everyone, stored = retry(lambda: load_price_inputs(day), DB_RETRY_DELAYS,
                                         is_transient_db_error, "Database read", sleep)
     if stored:
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
-                    "bemerkung": "Tag schon gespeichert"})
-        return "uebersprungen", f"Prices for {day} are already stored; nothing to do.", None
+        record_run({**run, "end_utc": utc_now(), "status": "skipped",
+                    "remark": "day already stored"})
+        return "skipped", f"Prices for {day} are already stored; nothing to do.", None
 
     results = fetch_grouped(client(), day, sleep)
     if not results:
-        note = "keine Kurse: kein Handelstag (Wochenende/Feiertag)"
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen", "bemerkung": note})
-        return "uebersprungen", f"No trading on {day} (Grouped Daily is empty).", note
+        note = "no prices: not a trading day (weekend/holiday)"
+        record_run({**run, "end_utc": utc_now(), "status": "skipped", "remark": note})
+        return "skipped", f"No trading on {day} (Grouped Daily is empty).", note
 
     fetched = utc_now()
     wanted = wanted_tickers(collected)
-    prices, missing = price_rows(results, wanted, day, QUELLE, fetched, rekonstruiert)
-    status, notes = "ok", [f"{len(prices)} von {len(wanted)} Tickern mit Kurs"]
+    prices, missing = price_rows(results, wanted, day, SOURCE, fetched, reconstructed)
+    status, notes = "ok", [f"{len(prices)} of {len(wanted)} tickers with a price"]
     if not collected:
-        status = "uebersprungen"
-        notes.append(f"keine ApeWisdom-Ticker für {day}, nur Benchmarks")
+        status = "skipped"
+        notes.append(f"no ApeWisdom tickers for {day}, benchmarks only")
     elif not prices:
-        status = "teilweise"
-        notes.append("kein gesammelter Ticker im Grouped Daily gefunden")
+        status = "partial"
+        notes.append("no collected ticker found in Grouped Daily")
 
     actions = []
     try:
@@ -182,24 +182,24 @@ def collect_prices(day, rekonstruiert, client, sleep):
         splits = client().splits(first, day)
         dividends = client().dividends(first, day)
         actions = corporate_action_rows(splits, dividends, wanted_tickers(everyone),
-                                        QUELLE, fetched, rekonstruiert)
-        notes.append(f"{len(actions)} Kapitalmaßnahmen {first}..{day}")
+                                        SOURCE, fetched, reconstructed)
+        notes.append(f"{len(actions)} corporate actions {first}..{day}")
     except Exception as exc:
         traceback.print_exc()
-        status = "teilweise"
-        notes.append(f"Splits/Dividenden fehlgeschlagen: {short_reason(exc)}")
+        status = "partial"
+        notes.append(f"splits/dividends failed: {short_reason(exc)}")
 
-    run.update(status=status, ende_utc=utc_now(), api_count=len(results),
-               bemerkung="; ".join(notes))
-    count = retry(lambda: write_rows([(KURS_INSERT_SQL, prices),
-                                      (MASSNAHME_INSERT_SQL, actions)], run),
+    run.update(status=status, end_utc=utc_now(), api_count=len(results),
+               remark="; ".join(notes))
+    count = retry(lambda: write_rows([(PRICE_INSERT_SQL, prices),
+                                      (CORPORATE_ACTION_INSERT_SQL, actions)], run),
                   DB_RETRY_DELAYS, is_transient_db_error, "Database write", sleep)
     if missing:
         log(f"No price on {day} for {len(missing)} tickers: {', '.join(missing[:30])}"
             f"{', ...' if len(missing) > 30 else ''}")
     message = (f"{count} rows stored for {day}: {len(prices)} prices of {len(wanted)} "
                f"tickers, {len(actions)} splits/dividends (status {status}).")
-    return status, message, run["bemerkung"]
+    return status, message, run["remark"]
 
 
 # --------------------------------------------------------------------------
@@ -258,7 +258,7 @@ def edgar_days(ref_day, done):
 
 
 def fetch_facts(sec, ciks, fetched):
-    """(edgar_aktien rows, CIKs that failed) for the CIKs' companyfacts."""
+    """(edgar_shares rows, CIKs that failed) for the CIKs' companyfacts."""
     rows, failed = [], []
     for cik in ciks:
         try:
@@ -276,36 +276,36 @@ def fetch_facts(sec, ciks, fetched):
 def edgar_index_day(sec, index_day, ref_day, ciks, sleep):
     """Handle one EDGAR index day; returns its status, or None when the index
     is not published yet (no run entry, tried again next time)."""
-    run = {"job": JOB_EDGAR, "datum": index_day, "start_utc": utc_now()}
+    run = {"job": JOB_EDGAR, "collection_date": index_day, "start_utc": utc_now()}
     # An exception while an index day is handled is logged here with that
-    # index day as datum; one before any index day (inputs, ticker_cik) is
+    # index day as collection_date; one before any index day (inputs, ticker_cik) is
     # logged by run_job with ref_day.
-    step = "Index"
+    step = "index"
     try:
         index = sec.daily_index(index_day)
         if index is None:
             if (ref_day - index_day).days <= EDGAR_INDEX_GRACE_DAYS:
                 log(f"EDGAR index for {index_day} not published yet; tried again next run")
                 return None
-            record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
-                        "bemerkung": "kein EDGAR-Index (Feiertag)"})
-            return "uebersprungen"
-        step = "Fakten"
+            record_run({**run, "end_utc": utc_now(), "status": "skipped",
+                        "remark": "no EDGAR index (holiday)"})
+            return "skipped"
+        step = "facts"
         filers = filing_ciks(index, ciks)
         rows, failed = fetch_facts(sec, filers, utc_now())
-        status = "teilweise" if failed else "ok"
-        notes = [f"{len(filers)} gesammelte CIKs mit 10-Q/10-K/20-F/40-F"]
+        status = "partial" if failed else "ok"
+        notes = [f"{len(filers)} collected CIKs with 10-Q/10-K/20-F/40-F"]
         if failed:
-            notes.append("companyfacts fehlgeschlagen: " + ", ".join(map(str, failed[:20])))
-        done = {**run, "status": status, "ende_utc": utc_now(), "api_count": len(index),
-                "seiten_ok": len(filers), "bemerkung": "; ".join(notes)}
+            notes.append("companyfacts failed: " + ", ".join(map(str, failed[:20])))
+        done = {**run, "status": status, "end_utc": utc_now(), "api_count": len(index),
+                "pages_ok": len(filers), "remark": "; ".join(notes)}
         count = retry(lambda: write_rows([(EDGAR_INSERT_SQL, rows)], done), DB_RETRY_DELAYS,
                       is_transient_db_error, "Database write", sleep)
     except Exception as exc:
         traceback.print_exc()
-        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": f"{step}: {short_reason(exc)}"})
-        return "fehler"
+        record_run({**run, "end_utc": utc_now(), "status": "failed",
+                    "remark": f"{step}: {short_reason(exc)}"})
+        return "failed"
     log(f"EDGAR {index_day}: {len(filers)} filers of interest, {count} new share facts"
         f"{f', {len(failed)} failed' if failed else ''}.")
     return status
@@ -318,14 +318,14 @@ def collect_edgar(ref_day, sleep):
                                     is_transient_db_error, "Database read", sleep)
     days = edgar_days(ref_day, done)
     if not days:
-        return "uebersprungen", "EDGAR: every index day is handled already.", None
+        return "skipped", "EDGAR: every index day is handled already.", None
     sec = SecClient(sleep=sleep)
     mapping = refresh_ticker_cik(sec, everyone, mapping, ref_day, sleep)
     ciks = collected_ciks(everyone, mapping)
     results = {d: edgar_index_day(sec, d, ref_day, ciks, sleep) for d in days}
-    bad = {d: s for d, s in results.items() if s in ("fehler", "teilweise")}
-    status = "fehler" if "fehler" in bad.values() else "teilweise" if bad else "ok"
-    summary = ", ".join(f"{d}: {s or 'noch nicht veröffentlicht'}" for d, s in results.items())
+    bad = {d: s for d, s in results.items() if s in ("failed", "partial")}
+    status = "failed" if "failed" in bad.values() else "partial" if bad else "ok"
+    summary = ", ".join(f"{d}: {s or 'not published yet'}" for d, s in results.items())
     return status, f"EDGAR index days handled ({summary}).", (
         "; ".join(f"{d}: {s}" for d, s in bad.items()) or None)
 
@@ -336,7 +336,7 @@ def collect_edgar(ref_day, sleep):
 
 def run_job(job, day, label, func, sleep):
     """Run one job; failures and partial runs are reported via Telegram, an
-    exception is also logged to sammel_lauf with datum day. Returns False if
+    exception is also logged to collector_run with collection_date day. Returns False if
     the job failed."""
     start = utc_now()
     try:
@@ -344,17 +344,17 @@ def run_job(job, day, label, func, sleep):
     except Exception as exc:
         traceback.print_exc()
         log(f"{label} failed.")
-        send_telegram_msg(f"{label} fehlgeschlagen!\nGrund: {html.escape(short_reason(exc))}",
+        send_telegram_msg(f"{label} failed!\nReason: {html.escape(short_reason(exc))}",
                           sleep)
-        record_run({"job": job, "datum": day, "start_utc": start, "ende_utc": utc_now(),
-                    "status": "fehler", "bemerkung": short_reason(exc)})
+        record_run({"job": job, "collection_date": day, "start_utc": start, "end_utc": utc_now(),
+                    "status": "failed", "remark": short_reason(exc)})
         return False
     log(message)
-    if status == "fehler":
-        send_telegram_msg(f"{label} fehlgeschlagen!\n{html.escape(notes or '')}", sleep)
+    if status == "failed":
+        send_telegram_msg(f"{label} failed!\n{html.escape(notes or '')}", sleep)
         return False
-    if status == "teilweise":
-        send_telegram_msg(f"{label} unvollständig.\n{html.escape(notes or '')}", sleep)
+    if status == "partial":
+        send_telegram_msg(f"{label} incomplete.\n{html.escape(notes or '')}", sleep)
     return True
 
 
@@ -368,7 +368,7 @@ def main(argv=None, sleep=time.sleep):
     auto_day = us_market_day()
     day = args.date or auto_day
     # Fetched later than the evening of the trading day: marked as reconstructed.
-    rekonstruiert = int(day != auto_day)
+    reconstructed = int(day != auto_day)
     clients = []
 
     def client():
@@ -376,8 +376,8 @@ def main(argv=None, sleep=time.sleep):
             clients.append(MassiveClient(sleep=sleep))
         return clients[0]
 
-    ok = run_job(JOB_KURSE, day, f"Kurse {day}",
-                 lambda: collect_prices(day, rekonstruiert, client, sleep), sleep)
+    ok = run_job(JOB_PRICES, day, f"Prices {day}",
+                 lambda: collect_prices(day, reconstructed, client, sleep), sleep)
     ok = run_job(JOB_EDGAR, day, f"EDGAR {day}", lambda: collect_edgar(day, sleep),
                  sleep) and ok
     return 0 if ok else 1

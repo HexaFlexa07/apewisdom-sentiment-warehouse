@@ -7,17 +7,17 @@ reported via Telegram. The exit status is non-zero on failure so cron.log
 shows it.
 
 All pages of the all-stocks list are stored (100 tickers per page), not only
-the top 100: the top 100 of a day are the rows with Rang <= 100. Page 1 is
+the top 100: the top 100 of a day are the rows with `Rank` <= 100. Page 1 is
 mandatory and retried for about 25 minutes; pages 2..n get a short retry of
 their own. When a later page still fails, the pages that were fetched are
-stored, the run is marked 'teilweise' and a Telegram warning names the
+stored, the run is marked 'partial' and a Telegram warning names the
 missing pages: an incomplete long tail is better than a lost day. For the
 same reason a single malformed result does not cost the day: a name longer
 than its column is truncated, and a result whose ticker or numbers do not fit
 the table is left out, named in the Telegram message and the run marked
-'teilweise'.
+'partial'.
 
-Every run (also failed and skipped ones) is logged to the sammel_lauf table
+Every run (also failed and skipped ones) is logged to the collector_run table
 with its UTC start and end, the API's count and pages, and its status.
 
 A day's stored data is never overwritten: when rows for today already exist,
@@ -37,7 +37,7 @@ import mysql.connector
 import requests
 from dotenv import load_dotenv
 
-from sammel_common import (
+from collector_common import (
     DB_RETRY_DELAYS,
     DUPLICATE_KEY_ERRNO,
     HTTP_TIMEOUT,
@@ -75,7 +75,7 @@ MAX_PAGES = 50
 RESULT_FIELDS = ("rank", "ticker", "name", "mentions", "upvotes",
                  "rank_24h_ago", "mentions_24h_ago")
 
-# Column limits of daten_sammlung: Name varchar(100), the numbers int(11).
+# Column limits of apewisdom_daily: Name varchar(100), the numbers int(11).
 NAME_MAX = 100
 INT_MIN, INT_MAX = -2 ** 31, 2 ** 31 - 1
 INT_FIELDS = ("rank", "mentions", "upvotes", "rank_24h_ago", "mentions_24h_ago")
@@ -84,17 +84,17 @@ NULLABLE_INT_FIELDS = {"mentions_24h_ago"}
 # Dropped tickers named in the run log and the Telegram message.
 DROPPED_LISTED_MAX = 20
 
-DAY_STORED_SQL = "SELECT 1 FROM daten_sammlung WHERE Date = %s LIMIT 1"
+DAY_STORED_SQL = "SELECT 1 FROM apewisdom_daily WHERE Date = %s LIMIT 1"
 
 # Plain INSERT: stored rows are never updated or replaced. Rows are checked
 # against the column limits beforehand (to_rows), so one malformed result
 # cannot fail the whole day. A duplicate (Date, Ticker) key means another run
 # stored the day meanwhile.
-INSERT_SQL = """INSERT INTO daten_sammlung
-    (Date, Rang, Ticker, Name, Mentions, Upvotes, rank_24h_ago, mentions_24h_ago)
+INSERT_SQL = """INSERT INTO apewisdom_daily
+    (Date, `Rank`, Ticker, Name, Mentions, Upvotes, rank_24h_ago, mentions_24h_ago)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"""
 
-# Server errors on the sammel_lauf insert that must not cost the day's data:
+# Server errors on the collector_run insert that must not cost the day's data:
 # the table is missing (schema.sql not applied yet) or the user lacks INSERT on it.
 RUN_LOG_SKIPPABLE_ERRNOS = {1142, 1146}
 
@@ -135,10 +135,10 @@ def fetch_all_pages(sleep=time.sleep):
 
     Returns (results, meta). results holds the API results of all fetched
     pages in page order. meta has count and pages as reported by the API (None
-    if missing), seiten_ok (pages fetched with results), fehlende_seiten
-    (pages that failed after their retries), bemerkungen (notes for the run
+    if missing), pages_ok (pages fetched with results), missing_pages
+    (pages that failed after their retries), remarks (notes for the run
     log), complete (False when pages are missing or not all were requested)
-    and start_utc / ende_utc of the crawl. A failure on page 1 is raised.
+    and start_utc / end_utc of the crawl. A failure on page 1 is raised.
     """
     start_utc = utc_now()
     first = retry(fetch_first_page, FETCH_RETRY_DELAYS, is_transient_fetch_error,
@@ -146,14 +146,14 @@ def fetch_all_pages(sleep=time.sleep):
     results = list(first["results"])
     count = positive_int(first.get("count"))
     pages = positive_int(first.get("pages"))
-    seiten_ok, missing, notes, complete = 1, [], [], True
+    pages_ok, missing, notes, complete = 1, [], [], True
 
     if pages is None:
-        notes.append("API meldet keine Seitenzahl; nur Seite 1 abgerufen")
+        notes.append("API reports no page count; only page 1 fetched")
         complete = False
         last = 1
     elif pages > MAX_PAGES:
-        notes.append(f"API meldet {pages} Seiten; nur {MAX_PAGES} abgerufen")
+        notes.append(f"API reports {pages} pages; only {MAX_PAGES} fetched")
         complete = False
         last = MAX_PAGES
     else:
@@ -170,16 +170,16 @@ def fetch_all_pages(sleep=time.sleep):
             continue
         if not data["results"]:
             # The list shrank while it was being crawled: later pages are empty too.
-            notes.append(f"Seite {n} leer, Abruf beendet")
+            notes.append(f"page {n} empty, fetch stopped")
             break
-        seiten_ok += 1
+        pages_ok += 1
         results.extend(data["results"])
 
     if missing:
         complete = False
-    meta = {"count": count, "pages": pages, "seiten_ok": seiten_ok,
-            "fehlende_seiten": missing, "bemerkungen": notes, "complete": complete,
-            "start_utc": start_utc, "ende_utc": utc_now()}
+    meta = {"count": count, "pages": pages, "pages_ok": pages_ok,
+            "missing_pages": missing, "remarks": notes, "complete": complete,
+            "start_utc": start_utc, "end_utc": utc_now()}
     return results, meta
 
 
@@ -191,7 +191,7 @@ def to_int(value):
 
 
 def valid_row(r, day):
-    """The daten_sammlung row for an API result, or None if it does not fit
+    """The apewisdom_daily row for an API result, or None if it does not fit
     the table: the ticker is not a string of 1..TICKER_MAX characters, the
     name is neither a string nor null, or a number is not a valid INT (only
     mentions_24h_ago may be null). A name longer than NAME_MAX is truncated."""
@@ -257,11 +257,11 @@ def today_already_stored(day):
 
 
 def write_rows(rows, day, run):
-    """Insert all rows and the run's sammel_lauf entry in a single transaction.
+    """Insert all rows and the run's collector_run entry in a single transaction.
 
     Returns (rows inserted, run log error), or None when data for the day was
     stored in the meantime (then nothing is written). The run log error is
-    None, or the reason the sammel_lauf entry could not be added because the
+    None, or the reason the collector_run entry could not be added because the
     table is missing or not writable; the data is committed anyway.
     """
     db = connect_db()
@@ -284,13 +284,13 @@ def write_rows(rows, day, run):
             count += cursor.rowcount
         run_log_error = None
         try:
-            insert_run(cursor, {**run, "zeilen": count})
+            insert_run(cursor, {**run, "rows_written": count})
         except mysql.connector.Error as exc:
             if exc.errno not in RUN_LOG_SKIPPABLE_ERRNOS:
                 raise
             # Only the failed statement is undone; the rows stay in the transaction.
             run_log_error = short_reason(exc)
-            log(f"Run log (sammel_lauf) not written: {run_log_error}")
+            log(f"Run log (collector_run) not written: {run_log_error}")
         db.commit()
         return count, run_log_error
     except BaseException:
@@ -303,39 +303,39 @@ def write_rows(rows, day, run):
 def page_summary(meta):
     pages = meta["pages"] if meta["pages"] is not None else "?"
     count = meta["count"] if meta["count"] is not None else "?"
-    return f"{meta['seiten_ok']}/{pages} Seiten, count {count}"
+    return f"{meta['pages_ok']}/{pages} pages, count {count}"
 
 
 def dropped_note(dropped):
     listed = ", ".join(repr(t) for t in dropped[:DROPPED_LISTED_MAX])
     more = ", ..." if len(dropped) > DROPPED_LISTED_MAX else ""
-    return f"{len(dropped)} ungültige Zeilen verworfen: {listed}{more}"
+    return f"{len(dropped)} invalid rows dropped: {listed}{more}"
 
 
 def run_notes(meta, stored, dropped):
     """Remarks for the run log: missing pages, dropped results, crawl notes,
     count mismatch."""
     notes = []
-    if meta["fehlende_seiten"]:
-        notes.append("Seiten fehlen: " + ", ".join(map(str, meta["fehlende_seiten"])))
+    if meta["missing_pages"]:
+        notes.append("pages missing: " + ", ".join(map(str, meta["missing_pages"])))
     if dropped:
         notes.append(dropped_note(dropped))
-    notes.extend(meta["bemerkungen"])
+    notes.extend(meta["remarks"])
     if meta["count"] is not None and stored != meta["count"]:
-        notes.append(f"count {meta['count']}, gespeichert {stored}")
+        notes.append(f"count {meta['count']}, stored {stored}")
     return "; ".join(notes) or None
 
 
 def main(sleep=time.sleep):
     load_dotenv()
     today = date.today()
-    run = {"job": JOB, "datum": today, "start_utc": utc_now()}
+    run = {"job": JOB, "collection_date": today, "start_utc": utc_now()}
     try:
         if retry(lambda: today_already_stored(today), DB_RETRY_DELAYS,
                  is_transient_db_error, "Database check", sleep):
             log(f"Data for {today} is already stored; nothing to do.")
-            record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
-                        "bemerkung": "Tag schon gespeichert"})
+            record_run({**run, "end_utc": utc_now(), "status": "skipped",
+                        "remark": "day already stored"})
             return 0
         results, meta = fetch_all_pages(sleep)
         rows, dropped = to_rows(results, today)
@@ -343,39 +343,39 @@ def main(sleep=time.sleep):
             raise ValueError(f"API response contains no valid results ({dropped_note(dropped)})")
         log(f"{len(rows)} tickers from {page_summary(meta)}")
         complete = meta["complete"] and not dropped
-        run.update(status="ok" if complete else "teilweise",
-                   ende_utc=meta["ende_utc"], api_count=meta["count"],
-                   api_pages=meta["pages"], seiten_ok=meta["seiten_ok"],
-                   bemerkung=run_notes(meta, len(rows), dropped))
+        run.update(status="ok" if complete else "partial",
+                   end_utc=meta["end_utc"], api_count=meta["count"],
+                   api_pages=meta["pages"], pages_ok=meta["pages_ok"],
+                   remark=run_notes(meta, len(rows), dropped))
         written = retry(lambda: write_rows(rows, today, run), DB_RETRY_DELAYS,
                         is_transient_db_error, "Database write", sleep)
     except Exception as exc:
         traceback.print_exc()
         log("Update failed.")
         send_telegram_msg(
-            "Update fehlgeschlagen: keine Daten gespeichert!\n"
-            f"Grund: {html.escape(short_reason(exc))}",
+            "Update failed: no data stored!\n"
+            f"Reason: {html.escape(short_reason(exc))}",
             sleep,
         )
-        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": short_reason(exc)})
+        record_run({**run, "end_utc": utc_now(), "status": "failed",
+                    "remark": short_reason(exc)})
         return 1
 
     if written is None:
         log(f"Data for {today} was stored by another run meanwhile; nothing written.")
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
-                    "bemerkung": "Tag von einem anderen Lauf gespeichert"})
+        record_run({**run, "end_utc": utc_now(), "status": "skipped",
+                    "remark": "day stored by another run"})
         return 0
     count, run_log_error = written
-    log(f"{count} Datensätze wurden eingefügt ({page_summary(meta)}).")
+    log(f"{count} rows inserted ({page_summary(meta)}).")
     if complete:
-        message = (f"Update durchgeführt: {count} Datensätze erfolgreich in MYSQL "
-                   f"gespeichert! ({page_summary(meta)})")
+        message = (f"Update done: {count} rows stored in MySQL! "
+                   f"({page_summary(meta)})")
     else:
-        message = (f"Update unvollständig: {count} Datensätze in MYSQL gespeichert "
-                   f"({page_summary(meta)}).\n{html.escape(run['bemerkung'] or '')}")
+        message = (f"Update incomplete: {count} rows stored in MySQL "
+                   f"({page_summary(meta)}).\n{html.escape(run['remark'] or '')}")
     if run_log_error:
-        message += ("\nWarnung: Lauf nicht in sammel_lauf protokolliert: "
+        message += ("\nWarning: run not logged in collector_run: "
                     f"{html.escape(run_log_error)}")
     send_telegram_msg(message, sleep)
     return 0

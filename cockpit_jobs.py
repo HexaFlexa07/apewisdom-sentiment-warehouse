@@ -42,50 +42,50 @@ class Job:
     interpreter: str = "venv"  # "venv" (venv/bin/python3) or "system" (/usr/bin/python3)
     schedule: str = ""
     description: str = ""
-    # sammel_lauf.job values the script writes (for the status page)
+    # collector_run.job values the script writes (for the status page)
     log_jobs: tuple = ()
 
 
 JOBS = (
-    Job("apewisdom", "ApeWisdom sammeln", "ApeWisdom.py",
-        schedule="täglich 16:00 und 18:00",
-        description="Reddit-Erwähnungen aller Ticker von apewisdom.io. Ist der Tag schon "
-                    "gespeichert, wird nichts geholt.",
+    Job("apewisdom", "Collect ApeWisdom", "ApeWisdom.py",
+        schedule="daily 16:00 and 18:00",
+        description="Reddit mentions of all tickers from apewisdom.io. If the day is "
+                    "stored already, nothing is fetched.",
         log_jobs=("apewisdom",)),
-    Job("leihe_1605", "Leihdaten (Slot 16:05)", "leihe.py", ("--slot", "1605"),
-        schedule="täglich 16:05",
-        description="IBKR-Leihgebühr und verfügbare Aktien, Slot 1605. Ein schon "
-                    "gespeicherter Slot wird nicht ergänzt.",
-        log_jobs=("leihe_1605",)),
-    Job("leihe_2145", "Leihdaten (Slot 21:45)", "leihe.py", ("--slot", "2145"),
-        schedule="täglich 21:45",
-        description="IBKR-Leihgebühr und verfügbare Aktien, Slot 2145.",
-        log_jobs=("leihe_2145",)),
-    Job("finra", "FINRA-Shortdaten", "finra.py",
-        schedule="täglich 02:20",
-        description="Short-Volumen des letzten US-Handelstags und neue Short-Interest-Stände.",
+    Job("borrow_1605", "Borrow data (slot 16:05)", "borrow.py", ("--slot", "1605"),
+        schedule="daily 16:05",
+        description="IBKR borrow fee and shares available, slot 1605. A slot that is "
+                    "stored already is not added to.",
+        log_jobs=("borrow_1605",)),
+    Job("borrow_2145", "Borrow data (slot 21:45)", "borrow.py", ("--slot", "2145"),
+        schedule="daily 21:45",
+        description="IBKR borrow fee and shares available, slot 2145.",
+        log_jobs=("borrow_2145",)),
+    Job("finra", "FINRA short data", "finra.py",
+        schedule="daily 02:20",
+        description="Short volume of the last US trading day and new short interest figures.",
         log_jobs=("finra",)),
-    Job("marktdaten", "Kurse & EDGAR", "marktdaten.py",
-        schedule="täglich 02:30",
-        description="Tageskurse, Splits und Dividenden (Massive) und Aktienzahlen aus "
-                    "SEC-EDGAR-Meldungen.",
-        log_jobs=("kurse", "edgar")),
-    Job("aktien", "Aktienanzahl (Rotation)", "aktien.py",
-        schedule="täglich 02:40",
-        description="Aktienzahl und Marktkapitalisierung von Massive, in der Rotation. "
-                    "Kann bis zu 4 Stunden laufen.",
-        log_jobs=("aktien",)),
-    Job("backup", "Backup jetzt", "backup.py", interpreter="system",
-        schedule="täglich 03:00",
-        description="Datenbank sichern, prüfen, an Telegram senden und alte Backups "
-                    "rotieren.",
+    Job("market_data", "Prices & EDGAR", "market_data.py",
+        schedule="daily 02:30",
+        description="Day prices, splits and dividends (Massive) and share counts from "
+                    "SEC EDGAR filings.",
+        log_jobs=("prices", "edgar")),
+    Job("shares", "Share counts (rotation)", "shares.py",
+        schedule="daily 02:40",
+        description="Share count and market cap from Massive, in the rotation. "
+                    "Can run for up to 4 hours.",
+        log_jobs=("shares",)),
+    Job("backup", "Backup now", "backup.py", interpreter="system",
+        schedule="daily 03:00",
+        description="Back up the database, verify it, send it to Telegram and rotate old "
+                    "backups.",
         log_jobs=()),
 )
 JOBS_BY_ID = {job.id: job for job in JOBS}
 
 
 class JobError(Exception):
-    """A job cannot be started; the message is German and shown as is."""
+    """A job cannot be started; the message is shown as is."""
 
 
 class UnknownJob(JobError):
@@ -100,7 +100,7 @@ def get_job(job_id):
     try:
         return JOBS_BY_ID[job_id]
     except KeyError:
-        raise UnknownJob(f"Unbekannter Job '{job_id}'.") from None
+        raise UnknownJob(f"Unknown job '{job_id}'.") from None
 
 
 # --------------------------------------------------------------------------
@@ -121,7 +121,7 @@ class Paths:
             project_dir=PROJECT_DIR,
             venv_python=PROJECT_DIR / "venv/bin/python3",
             system_python=Path("/usr/bin/python3"),
-            run_dir=PROJECT_DIR / "cockpit_laeufe",
+            run_dir=PROJECT_DIR / "cockpit_runs",
             work_dir=Path.home(),
         )
 
@@ -249,8 +249,8 @@ class Runner:
             pids = running_pids(job, self.processes())
             if pids:
                 raise AlreadyRunning(
-                    f"{job.label} läuft bereits (PID {', '.join(map(str, pids))}); "
-                    "warte, bis der Lauf fertig ist.")
+                    f"{job.label} is already running (PID {', '.join(map(str, pids))}); "
+                    "wait until the run has finished.")
             self.paths.run_dir.mkdir(parents=True, exist_ok=True)
             run_id = (datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{job.id}-"
                       + uuid.uuid4().hex[:6])
@@ -261,7 +261,7 @@ class Runner:
                                   stdin=subprocess.DEVNULL, stdout=log_file,
                                   stderr=subprocess.STDOUT, start_new_session=True)
             meta = {"id": run_id, "job": job.id, "label": job.label, "argv": argv,
-                    "pid": proc.pid, "start": now_iso(), "ende": None, "exitcode": None}
+                    "pid": proc.pid, "start": now_iso(), "end": None, "exitcode": None}
             self._write_meta(meta)
         waiter = threading.Thread(target=self._wait, args=(proc, meta), name=run_id, daemon=True)
         waiter.start()
@@ -271,7 +271,7 @@ class Runner:
 
     def _wait(self, proc, meta):
         code = proc.wait()
-        self._write_meta({**meta, "ende": now_iso(), "exitcode": code})
+        self._write_meta({**meta, "end": now_iso(), "exitcode": code})
 
     def _write_meta(self, meta):
         path = self.paths.run_dir / f"{meta['id']}.json"
@@ -283,29 +283,29 @@ class Runner:
 
     def _read_meta(self, run_id):
         if not RUN_ID_RE.match(run_id or ""):
-            raise JobError("Unbekannter Lauf.")
+            raise JobError("Unknown run.")
         path = self.paths.run_dir / f"{run_id}.json"
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            raise JobError("Unbekannter Lauf.") from None
+            raise JobError("Unknown run.") from None
 
     def with_state(self, meta, processes=None):
-        """The run's metadata with its state: 'laeuft', 'fertig' or 'unbekannt'
+        """The run's metadata with its state: 'running', 'finished' or 'unknown'
         (ended without a recorded exit code, e.g. the app restarted while it
         ran and it has ended since)."""
         if meta.get("exitcode") is None:
             if any(w.name == meta.get("id") and w.is_alive() for w in self.waiters):
-                return {**meta, "zustand": "laeuft"}
+                return {**meta, "state": "running"}
             job = JOBS_BY_ID.get(meta.get("job"))
             processes = self.processes() if processes is None else processes
             if job and meta.get("pid") in running_pids(job, processes):
-                return {**meta, "zustand": "laeuft"}
+                return {**meta, "state": "running"}
             try:
                 meta = self._read_meta(meta.get("id"))
             except JobError:
                 pass
-        return {**meta, "zustand": "fertig" if meta.get("exitcode") is not None else "unbekannt"}
+        return {**meta, "state": "finished" if meta.get("exitcode") is not None else "unknown"}
 
     def read(self, run_id, offset=0, limit=256 * 1024):
         """The run's state and its output from byte offset on."""
@@ -326,8 +326,8 @@ class Runner:
             if cut > 0 and chunk[cut - 1] >= 0xC0:
                 cut -= 1
         text = chunk[:cut].decode("utf-8", "replace")
-        return {**meta, "ausgabe": text, "offset": offset + cut,
-                "mehr": len(chunk) == limit}
+        return {**meta, "output": text, "offset": offset + cut,
+                "more": len(chunk) == limit}
 
     def recent(self, count=20):
         runs = []
@@ -358,8 +358,8 @@ class Runner:
 def job_overview(processes=None):
     """All allowlisted jobs with their running PIDs (any starter)."""
     processes = list_processes() if processes is None else processes
-    return [{"id": j.id, "label": j.label, "skript": " ".join((j.script, *j.args)),
-             "zeitplan": j.schedule, "beschreibung": j.description,
+    return [{"id": j.id, "label": j.label, "script": " ".join((j.script, *j.args)),
+             "schedule": j.schedule, "description": j.description,
              "pids": running_pids(j, processes)} for j in JOBS]
 
 

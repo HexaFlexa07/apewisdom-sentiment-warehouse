@@ -1,15 +1,15 @@
 """One-time reconstruction of the past market cap (run by hand, after
-backfill_kurse.py).
+backfill_prices.py).
 
-The result is COMPUTED, not observed, and goes only into mcap_rekonstruiert
-(methode 'runde2_edgar_v1'); the live tables are never written.
+The result is COMPUTED, not observed, and goes only into mcap_reconstructed
+(method 'round2_edgar_v1'); the live tables are never written.
 
 1. EDGAR: ticker_cik is refreshed from SEC's ticker list, then the XBRL
-   companyfacts of every collected ticker's CIK go into edgar_aktien (share
+   companyfacts of every collected ticker's CIK go into edgar_shares (share
    counts with their filing date). CIKs that already have rows (the nightly
    job stores a company's whole history) are not fetched again, so the step
    resumes where it stopped.
-2. Market cap per (Date, Ticker) of kurs_taeglich = point-in-time share count
+2. Market cap per (Date, Ticker) of price_daily = point-in-time share count
    x unadjusted close, following the round-2 method without its yfinance part:
    - share count: dei:EntityCommonStockSharesOutstanding (cover page); only
      for issuers without any such fact us-gaap:CommonStockSharesOutstanding.
@@ -17,10 +17,10 @@ The result is COMPUTED, not observed, and goes only into mcap_rekonstruiert
    - a count is known from the day after it was filed (strictly
      point-in-time); on each day the known count with the latest as-of date
      is used, if it is at most STALE_DAYS old, and carried across the splits
-     between its as-of date and the day (kapitalmassnahme).
+     between its as-of date and the day (corporate_action).
    - split basis: a count that lies more than 2x from the median of its +-3
      neighbours and is brought within 1.5x by the factor of a split within 90
-     days is corrected (split_korrigiert = 1). The neighbours include LATER
+     days is corrected (split_corrected = 1). The neighbours include LATER
      share counts (never prices): the one known departure from a strictly
      point-in-time view. Isolated outliers (> 40% from both neighbours) are
      dropped.
@@ -31,7 +31,7 @@ The result is COMPUTED, not observed, and goes only into mcap_rekonstruiert
      The rule depends only on the EDGAR facts, not on other tables or on
      when the script runs.
 
-Idempotent: existing (Date, Ticker, methode) rows are skipped, so running it
+Idempotent: existing (Date, Ticker, method) rows are skipped, so running it
 again later only adds new days.
 
     python3 backfill_mcap.py
@@ -49,7 +49,21 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 
-from marktquellen import (
+from collector_common import (
+    DB_RETRY_DELAYS,
+    close_quietly,
+    connect_db,
+    insert_run,
+    is_transient_db_error,
+    log,
+    record_run,
+    retry,
+    rollback_quietly,
+    send_telegram_msg,
+    short_reason,
+    utc_now,
+)
+from market_sources import (
     ALL_TICKERS_SQL,
     DEI_SHARES,
     EDGAR_INSERT_SQL,
@@ -66,23 +80,9 @@ from marktquellen import (
     to_decimal,
     us_market_day,
 )
-from sammel_common import (
-    DB_RETRY_DELAYS,
-    close_quietly,
-    connect_db,
-    insert_run,
-    is_transient_db_error,
-    log,
-    record_run,
-    retry,
-    rollback_quietly,
-    send_telegram_msg,
-    short_reason,
-    utc_now,
-)
 
 JOB = "backfill_mcap"
-METHODE = "runde2_edgar_v1"
+METHOD = "round2_edgar_v1"
 FIRST_DAY = "2025-11-11"
 
 STALE_DAYS = 400                  # share counts older than this are not used
@@ -94,20 +94,20 @@ OUTLIER = 0.4                     # log distance to both neighbours: isolated ou
 NEIGHBOURS = 3
 FOREIGN_FORMS = ("20-F", "40-F", "20-F/A", "40-F/A")   # share basis unknown: skipped
 
-EDGAR_CIKS_SQL = "SELECT DISTINCT cik FROM edgar_aktien"
-EDGAR_ROWS_SQL = "SELECT cik, accn, konzept, stichtag, wert, eingereicht FROM edgar_aktien"
-CLOSES_SQL = """SELECT Date, Ticker, close_ FROM kurs_taeglich
-    WHERE Date >= %s AND Date <= %s AND close_ IS NOT NULL ORDER BY Date, quelle"""
-MAX_KURS_DAY_SQL = "SELECT MAX(Date) FROM kurs_taeglich"
-SPLITS_SQL = """SELECT Ticker, stichtag, split_von, split_zu FROM kapitalmassnahme
-    WHERE art = 'split' ORDER BY stichtag, quelle"""
-FOREIGN_CIKS_SQL = ("SELECT DISTINCT cik FROM edgar_aktien WHERE formular IN ("
+EDGAR_CIKS_SQL = "SELECT DISTINCT cik FROM edgar_shares"
+EDGAR_ROWS_SQL = "SELECT cik, accn, concept, period_end, shares, filed FROM edgar_shares"
+CLOSES_SQL = """SELECT Date, Ticker, close_ FROM price_daily
+    WHERE Date >= %s AND Date <= %s AND close_ IS NOT NULL ORDER BY Date, source"""
+MAX_PRICE_DAY_SQL = "SELECT MAX(Date) FROM price_daily"
+SPLITS_SQL = """SELECT Ticker, effective_date, split_from, split_to FROM corporate_action
+    WHERE kind = 'split' ORDER BY effective_date, source"""
+FOREIGN_CIKS_SQL = ("SELECT DISTINCT cik FROM edgar_shares WHERE form IN ("
                     + ", ".join(f"'{form}'" for form in FOREIGN_FORMS) + ")")
-EXISTING_SQL = """SELECT Date, Ticker FROM mcap_rekonstruiert
-    WHERE methode = %s AND Date >= %s AND Date <= %s"""
-INSERT_SQL = """INSERT INTO mcap_rekonstruiert
-    (Date, Ticker, methode, aktien, aktien_quelle, aktien_bekannt_ab, split_korrigiert,
-     kurs, market_cap, erzeugt_utc)
+EXISTING_SQL = """SELECT Date, Ticker FROM mcap_reconstructed
+    WHERE method = %s AND Date >= %s AND Date <= %s"""
+INSERT_SQL = """INSERT INTO mcap_reconstructed
+    (Date, Ticker, method, shares, shares_source, shares_known_from, split_corrected,
+     close_price, market_cap, created_utc)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 
 
@@ -116,8 +116,8 @@ INSERT_SQL = """INSERT INTO mcap_rekonstruiert
 # --------------------------------------------------------------------------
 
 def share_records(edgar_rows):
-    """Share-count records of one CIK from edgar_aktien rows
-    (accn, konzept, stichtag, wert, eingereicht): the cover-page concept if
+    """Share-count records of one CIK from edgar_shares rows
+    (accn, concept, period_end, shares, filed): the cover-page concept if
     the issuer has any, else the balance-sheet one. One record per (as-of,
     filing day) (of several filings that day the last accession number wins).
     Returns [{'asof', 'known', 'val'}]."""
@@ -189,7 +189,7 @@ def pit_counts(records, days):
 
 
 def reconstruct(ticker, closes, records, splits, created):
-    """mcap_rekonstruiert rows of one ticker: closes {day: unadjusted close},
+    """mcap_reconstructed rows of one ticker: closes {day: unadjusted close},
     records from share_records(), splits [(day, ratio)]."""
     today = to_today(records, splits)
     rows = []
@@ -198,7 +198,7 @@ def reconstruct(ticker, closes, records, splits, created):
         mcap = shares * closes[day]
         if mcap < MIN_MCAP:
             continue
-        rows.append((day, ticker, METHODE, int(round(shares)), "edgar",
+        rows.append((day, ticker, METHOD, int(round(shares)), "edgar",
                      rec["known"] + timedelta(days=1), int(rec["fixed"]),
                      to_decimal(closes[day], 6), to_decimal(mcap, 2), created))
     return rows
@@ -263,17 +263,17 @@ def load_inputs(cursor, first, last):
         closes.setdefault(ticker, {}).setdefault(day, float(close))
     splits = {}
     seen = set()
-    for ticker, when, von, zu in rows_of(cursor, SPLITS_SQL):
+    for ticker, when, split_from, split_to in rows_of(cursor, SPLITS_SQL):
         key = (ticker_key(ticker), when)
-        if von and zu and key not in seen:
+        if split_from and split_to and key not in seen:
             seen.add(key)
-            splits.setdefault(key[0], []).append((when, float(zu) / float(von)))
+            splits.setdefault(key[0], []).append((when, float(split_to) / float(split_from)))
     edgar = {}
-    for cik, accn, konzept, stichtag, wert, filed in rows_of(cursor, EDGAR_ROWS_SQL):
-        edgar.setdefault(cik, []).append((accn, konzept, stichtag, wert, filed))
+    for cik, accn, concept, period_end, shares, filed in rows_of(cursor, EDGAR_ROWS_SQL):
+        edgar.setdefault(cik, []).append((accn, concept, period_end, shares, filed))
     mapping = rows_of(cursor, TICKER_CIK_SQL)
     foreign = set(fetch_column(cursor, FOREIGN_CIKS_SQL))
-    existing = {(d, ticker_key(t)) for d, t in rows_of(cursor, EXISTING_SQL, (METHODE, first, last))}
+    existing = {(d, ticker_key(t)) for d, t in rows_of(cursor, EXISTING_SQL, (METHOD, first, last))}
     return closes, splits, edgar, mapping, foreign, existing
 
 
@@ -322,41 +322,41 @@ def main(argv=None, sleep=time.sleep):
     parser.add_argument("--from", dest="first", type=parse_day, default=parse_day(FIRST_DAY),
                         help=f"first day YYYY-MM-DD (default {FIRST_DAY})")
     parser.add_argument("--to", dest="last", type=parse_day,
-                        help="last day YYYY-MM-DD (default: the newest day in kurs_taeglich)")
+                        help="last day YYYY-MM-DD (default: the newest day in price_daily)")
     args = parser.parse_args(argv)
     load_dotenv()
-    run = {"job": JOB, "datum": args.last or us_market_day(), "start_utc": utc_now()}
+    run = {"job": JOB, "collection_date": args.last or us_market_day(), "start_utc": utc_now()}
     try:
-        last = args.last or db_call(lambda c: fetch_column(c, MAX_KURS_DAY_SQL), sleep)[0]
+        last = args.last or db_call(lambda c: fetch_column(c, MAX_PRICE_DAY_SQL), sleep)[0]
         if last is None:
-            raise ValueError("kurs_taeglich is empty: run backfill_kurse.py first")
-        run["datum"] = last
+            raise ValueError("price_daily is empty: run backfill_prices.py first")
+        run["collection_date"] = last
         fetched, facts, failed = fetch_edgar(SecClient(sleep=sleep), sleep, us_market_day())
-        notes = [f"EDGAR: {fetched} CIKs abgerufen, {facts} Fakten"]
+        notes = [f"EDGAR: {fetched} CIKs fetched, {facts} facts"]
         if failed:
-            notes.append(f"{len(failed)} CIKs fehlgeschlagen: "
+            notes.append(f"{len(failed)} CIKs failed: "
                          + ", ".join(map(str, failed[:15])))
         inserted, tickers, discarded = compute(args.first, last, sleep)
     except (Exception, KeyboardInterrupt) as exc:
         traceback.print_exc()
         log("Market cap backfill stopped; run it again to resume.")
         if not isinstance(exc, KeyboardInterrupt):
-            send_telegram_msg(f"Mcap-Backfill fehlgeschlagen!\n"
-                              f"Grund: {html.escape(short_reason(exc))}", sleep)
-        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": short_reason(exc)})
+            send_telegram_msg(f"Market cap backfill failed!\n"
+                              f"Reason: {html.escape(short_reason(exc))}", sleep)
+        record_run({**run, "end_utc": utc_now(), "status": "failed",
+                    "remark": short_reason(exc)})
         return 1
-    notes.append(f"{args.first}..{last}: {inserted} Zeilen für {tickers} Ticker ({METHODE})")
+    notes.append(f"{args.first}..{last}: {inserted} rows for {tickers} tickers ({METHOD})")
     if discarded:
-        notes.append(f"{len(discarded)} Ticker verworfen: " + ", ".join(discarded[:10]))
+        notes.append(f"{len(discarded)} tickers discarded: " + ", ".join(discarded[:10]))
         for line in discarded:
             log(f"discarded {line}")
-    status = "teilweise" if failed else "ok"
-    db_call(lambda c: insert_run(c, {**run, "ende_utc": utc_now(), "status": status,
-                                     "zeilen": inserted, "bemerkung": "; ".join(notes)}), sleep)
+    status = "partial" if failed else "ok"
+    db_call(lambda c: insert_run(c, {**run, "end_utc": utc_now(), "status": status,
+                                     "rows_written": inserted, "remark": "; ".join(notes)}), sleep)
     log("Market cap backfill done. " + "; ".join(notes))
     if failed:
-        send_telegram_msg("Mcap-Backfill unvollständig.\n" + html.escape("; ".join(notes)), sleep)
+        send_telegram_msg("Market cap backfill incomplete.\n" + html.escape("; ".join(notes)), sleep)
     return 0
 
 

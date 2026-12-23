@@ -17,9 +17,9 @@ from unittest import mock
 import requests
 
 import backfill_finra
+import collector_common
 import finra
-import sammel_common
-from test_marktdaten import ENV, FakeDb, FakeHttp
+from test_market_data import ENV, FakeDb, FakeHttp
 
 D = date
 DAY = D(2026, 12, 22)       # a Tuesday: the last finished trading day of the run
@@ -200,13 +200,13 @@ class ShortInterestParsingTest(unittest.TestCase):
         text = si_file([si_record(SETTLEMENT, "GME", 50_000_000, 48_000_000, dtc="999.99",
                                   revision="R", split="S")])
         self.assertEqual(finra.parse_short_interest(text, SETTLEMENT)["GME"], {
-            "short_interest": 50_000_000, "vorher": 48_000_000, "avg_volumen": 1000,
-            "days_to_cover": Decimal("999.99"), "markt": "NYSE", "revidiert": 1, "split": 1})
+            "short_interest": 50_000_000, "prev": 48_000_000, "avg_volume": 1000,
+            "days_to_cover": Decimal("999.99"), "market": "NYSE", "revised": 1, "split": 1})
 
     def test_unquoted_older_file_with_a_quote_in_a_name(self):
         text = si_file([si_record(SETTLEMENT, "GME", 7, name='"Game" Stop Inc')], quoted=False)
         record = finra.parse_short_interest(text, SETTLEMENT)["GME"]
-        self.assertEqual((record["short_interest"], record["revidiert"]), (7, 0))
+        self.assertEqual((record["short_interest"], record["revised"]), (7, 0))
 
     def test_missing_field_short_line_wrong_date_or_no_rows(self):
         with self.assertRaises(finra.IncompleteFile):
@@ -238,7 +238,7 @@ class ShortInterestParsingTest(unittest.TestCase):
         self.assertEqual(by_ticker["LENB"][2], 9)
         self.assertNotIn("LEN.B", by_ticker)   # LENB is a wanted ticker of its own
         self.assertEqual(missing, ["ABC.B", "BRK.C", "XYZ.D", "LEN.B", "IWM"])
-        self.assertEqual(by_ticker["SPY"][9], D(2026, 12, 9))      # veroeffentlicht
+        self.assertEqual(by_ticker["SPY"][9], D(2026, 12, 9))      # published
 
 
 class FinraClientTest(unittest.TestCase):
@@ -258,13 +258,13 @@ class FinraClientTest(unittest.TestCase):
             200, sv_file(DAY, [("GME", "1", "0", "2", "Q")]), "Tue, 22 Dec 2026 22:17:59 GMT"))
         self.http.route("FORFshvol20261222.txt", lambda u, p: Response(
             200, sv_file(DAY, [("AABB", "3", "0", "4", "O")]), "Tue, 22 Dec 2026 22:18:03 GMT"))
-        rows, stand = self.client.short_volume(DAY)
+        rows, file_time = self.client.short_volume(DAY)
         self.assertEqual(set(rows), {"GME", "AABB"})
-        self.assertEqual(stand, datetime(2026, 12, 22, 22, 18, 3))
+        self.assertEqual(file_time, datetime(2026, 12, 22, 22, 18, 3))
         self.assertEqual([c[0] for c in self.http.calls], [
             "https://cdn.finra.org/equity/regsho/daily/CNMSshvol20261222.txt",
             "https://cdn.finra.org/equity/regsho/daily/FORFshvol20261222.txt"])
-        self.assertEqual(self.http.calls[0][2]["User-Agent"], sammel_common.USER_AGENT)
+        self.assertEqual(self.http.calls[0][2]["User-Agent"], collector_common.USER_AGENT)
         self.assertEqual(self.sleeps, [finra.REQUEST_INTERVAL] * 2)
 
     def test_truncated_file_and_server_error_are_downloaded_again(self):
@@ -273,9 +273,9 @@ class FinraClientTest(unittest.TestCase):
                    Response(200, si_file([si_record(SETTLEMENT, "GME", 7)]))]
         self.http.route("shrt20261130.csv", lambda u, p: answers.pop(0))
         with contextlib.redirect_stdout(self.output):
-            rows, stand = self.client.short_interest(SETTLEMENT)
+            rows, file_time = self.client.short_interest(SETTLEMENT)
         self.assertEqual(rows["GME"]["short_interest"], 7)
-        self.assertIsNone(stand)
+        self.assertIsNone(file_time)
         self.assertEqual([s for s in self.sleeps if s != finra.REQUEST_INTERVAL],
                          list(finra.FETCH_RETRY_DELAYS[:2]))
 
@@ -294,13 +294,13 @@ class FinraDb(FakeDb):
     def add_default_handlers(self):
         super().add_default_handlers()
         self.handle(finra.SV_DAYS_STORED_SQL, lambda db, p: [
-            (d,) for d in dict.fromkeys(r[0] for r in db.rows("finra_short_volumen")
+            (d,) for d in dict.fromkeys(r[0] for r in db.rows("finra_short_volume")
                                         if r[0] >= p[0])])
         self.handle(finra.SI_STORED_SQL, lambda db, p: [
             (d,) for d in dict.fromkeys(r[0] for r in db.rows("finra_short_interest")
                                         if r[0] >= p[0])])
         self.handle(backfill_finra.SV_DAY_STORED_SQL, lambda db, p: [
-            (1,) for r in db.rows("finra_short_volumen") if r[0] == p[0]][:1])
+            (1,) for r in db.rows("finra_short_volume") if r[0] == p[0]][:1])
         self.handle(finra.SI_TICKERS_SQL, lambda db, p: [
             (r[1],) for r in db.rows("finra_short_interest") if r[0] == p[0]])
 
@@ -344,10 +344,10 @@ class RunTestCase(unittest.TestCase):
         self.sleeps = []
         patches = [
             mock.patch.dict(os.environ, ENV),
-            mock.patch.object(sammel_common.mysql.connector, "connect",
+            mock.patch.object(collector_common.mysql.connector, "connect",
                               side_effect=self.db.connect),
             mock.patch.object(finra.requests, "get", side_effect=self.http.get),
-            mock.patch.object(sammel_common.requests, "post"),
+            mock.patch.object(collector_common.requests, "post"),
         ]
         started = [p.start() for p in patches]
         self.post = started[3]
@@ -382,7 +382,7 @@ class FinraMainTest(RunTestCase):
 
     def store_lookback_days(self):
         for day in finra.trading_days(D(2026, 12, 1), D(2026, 12, 21)):
-            self.db.tables["finra_short_volumen"][(day, "SPY")] = (day, "SPY")
+            self.db.tables["finra_short_volume"][(day, "SPY")] = (day, "SPY")
 
     def store_short_interest(self):
         for ticker in ("GME", "BRK.B", "AIRE", "KO", "SPY", "IWM"):
@@ -391,11 +391,11 @@ class FinraMainTest(RunTestCase):
     def test_stores_the_day_and_the_new_short_interest(self):
         self.store_lookback_days()
         self.assertEqual(self.run_main(), 0)
-        volume = {r[1]: r for r in self.db.rows("finra_short_volumen") if r[0] == DAY}
+        volume = {r[1]: r for r in self.db.rows("finra_short_volume") if r[0] == DAY}
         self.assertEqual(set(volume), {"GME", "BRK.B", "SPY", "IWM"})
         self.assertEqual(volume["GME"][2:6], (Decimal("100"), Decimal("0"), Decimal("250.5"),
                                               "B,Q,N"))
-        self.assertEqual(volume["GME"][7], 0)                       # rekonstruiert
+        self.assertEqual(volume["GME"][7], 0)                       # reconstructed
         interest = {r[1]: r for r in self.db.rows("finra_short_interest") if r[0] == SETTLEMENT}
         # every ticker ever collected (KO only on another day) plus the benchmarks
         self.assertEqual(set(interest), {"GME", "BRK.B", "KO", "SPY"})
@@ -403,15 +403,15 @@ class FinraMainTest(RunTestCase):
         self.assertEqual((gme[0], gme[2], gme[9], gme[10], gme[12]),
                          (SETTLEMENT, 1000, D(2026, 12, 9), datetime(2026, 12, 14, 11, 0, 12), 0))
         (run,) = self.runs("finra")
-        self.assertEqual((run["status"], run["datum"], run["zeilen"]), ("ok", DAY, 8))
-        self.assertIn("Short-Volumen 2026-12-22: 4 von 5 Tickern", run["bemerkung"])
-        self.assertIn("Short Interest 2026-11-30: 4 von 6 Tickern", run["bemerkung"])
-        self.assertEqual(run["quelle_stand"], "2026-12-22 22:17:59 UTC")
+        self.assertEqual((run["status"], run["collection_date"], run["rows_written"]), ("ok", DAY, 8))
+        self.assertIn("short volume 2026-12-22: 4 of 5 tickers", run["remark"])
+        self.assertIn("short interest 2026-11-30: 4 of 6 tickers", run["remark"])
+        self.assertEqual(run["source_timestamp"], "2026-12-22 22:17:59 UTC")
         self.post.assert_not_called()
 
     def test_missed_days_are_caught_up_as_reconstructed(self):
         self.assertEqual(self.run_main(), 0)
-        days = {r[0]: r[7] for r in self.db.rows("finra_short_volumen")}
+        days = {r[0]: r[7] for r in self.db.rows("finra_short_volume")}
         self.assertEqual(days[DAY], 0)
         self.assertEqual(days[D(2026, 12, 21)], 1)
         self.assertEqual(min(days), D(2026, 12, 14))
@@ -425,7 +425,7 @@ class FinraMainTest(RunTestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(len(self.http.calls), calls)
         self.assertEqual(self.db.tables, before)
-        self.assertEqual([r["status"] for r in self.runs("finra")], ["ok", "uebersprungen"])
+        self.assertEqual([r["status"] for r in self.runs("finra")], ["ok", "skipped"])
 
     def test_ticker_collected_later_gets_the_newest_short_interest(self):
         self.store_lookback_days()
@@ -443,9 +443,9 @@ class FinraMainTest(RunTestCase):
         aapl = interest[(SETTLEMENT, "AAPL")]
         self.assertEqual((aapl[2], aapl[9], aapl[12]), (1004, D(2026, 12, 9), 1))
         run = self.runs("finra")[-1]
-        self.assertEqual((run["status"], run["zeilen"]), ("ok", 1))
-        self.assertIn("Short Interest 2026-11-30 nachgeladen: 1 von 3 fehlenden Tickern",
-                      run["bemerkung"])
+        self.assertEqual((run["status"], run["rows_written"]), ("ok", 1))
+        self.assertIn("short interest 2026-11-30 refilled: 1 of 3 missing tickers",
+                      run["remark"])
 
     def test_ticker_not_in_finras_file_costs_one_download_and_stores_nothing(self):
         self.store_lookback_days()
@@ -456,8 +456,8 @@ class FinraMainTest(RunTestCase):
         self.assertEqual(len(self.http.calls), calls + 1)
         self.assertEqual(self.db.tables, before)
         run = self.runs("finra")[-1]
-        self.assertEqual(run["status"], "uebersprungen")
-        self.assertIn("nachgeladen: 0 von 2 fehlenden Tickern", run["bemerkung"])
+        self.assertEqual(run["status"], "skipped")
+        self.assertIn("refilled: 0 of 2 missing tickers", run["remark"])
 
     def test_stored_key_is_skipped_not_overwritten(self):
         self.store_lookback_days()
@@ -476,7 +476,7 @@ class FinraMainTest(RunTestCase):
                 mock.patch.object(finra, "new_york_today", lambda: D(2026, 12, 19)):
             self.assertEqual(self.run_main(), 0)
         self.assertEqual(len(self.http.calls), calls)
-        self.assertEqual(self.runs("finra")[-1]["status"], "uebersprungen")
+        self.assertEqual(self.runs("finra")[-1]["status"], "skipped")
         self.post.assert_not_called()
 
     def test_day_not_yet_published_is_skipped_not_an_error(self):
@@ -485,8 +485,8 @@ class FinraMainTest(RunTestCase):
         self.store_short_interest()
         self.assertEqual(self.run_main(), 0)
         (run,) = self.runs("finra")
-        self.assertEqual(run["status"], "uebersprungen")
-        self.assertIn("Short-Volumen 2026-12-22 noch nicht veröffentlicht", run["bemerkung"])
+        self.assertEqual(run["status"], "skipped")
+        self.assertIn("short volume 2026-12-22 not published yet", run["remark"])
         self.post.assert_not_called()
 
     def test_short_interest_not_yet_on_the_cdn_is_tried_again(self):
@@ -495,8 +495,8 @@ class FinraMainTest(RunTestCase):
         with mock.patch.object(finra, "new_york_today", lambda: D(2026, 12, 15)):
             self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.runs("finra")[0]["status"], "ok")
-        self.assertIn("Short Interest 2026-11-30 noch nicht auf dem CDN",
-                      self.runs("finra")[0]["bemerkung"])
+        self.assertIn("short interest 2026-11-30 not on the CDN yet",
+                      self.runs("finra")[0]["remark"])
         self.cdn.interest[SETTLEMENT] = [si_record(SETTLEMENT, "GME", 5)]
         self.assertEqual(self.run_main(), 0)
         self.assertEqual({r[1] for r in self.db.rows("finra_short_interest")
@@ -509,17 +509,17 @@ class FinraMainTest(RunTestCase):
         with mock.patch.object(finra, "new_york_today", lambda: D(2026, 12, 24)):
             self.assertEqual(self.run_main(), 0)
         (run,) = self.runs("finra")
-        self.assertEqual(run["status"], "teilweise")
-        self.assertIn("fehlt noch auf dem FINRA-CDN", run["bemerkung"])
-        self.assertIn("unvollständig", self.telegram_texts()[0])
+        self.assertEqual(run["status"], "partial")
+        self.assertIn("still missing on FINRA's CDN", run["remark"])
+        self.assertIn("incomplete", self.telegram_texts()[0])
 
     def test_day_without_collected_tickers_stores_the_benchmarks(self):
         self.store_lookback_days()
         self.db.collected[DAY] = []
         self.assertEqual(self.run_main(), 0)
-        volume = {r[1] for r in self.db.rows("finra_short_volumen") if r[0] == DAY}
+        volume = {r[1] for r in self.db.rows("finra_short_volume") if r[0] == DAY}
         self.assertEqual(volume, {"SPY", "IWM"})
-        self.assertIn("nur Benchmarks", self.runs("finra")[0]["bemerkung"])
+        self.assertIn("benchmarks only", self.runs("finra")[0]["remark"])
 
     def test_empty_file_stores_nothing(self):
         self.store_lookback_days()
@@ -527,17 +527,17 @@ class FinraMainTest(RunTestCase):
         self.store_short_interest()
         self.assertEqual(self.run_main(), 0)
         (run,) = self.runs("finra")
-        self.assertEqual((run["status"], run["zeilen"]), ("uebersprungen", 0))
+        self.assertEqual((run["status"], run["rows_written"]), ("skipped", 0))
 
     def test_part_failing_stores_the_other_part_and_alerts(self):
         self.store_lookback_days()
         self.http.route("/biweekly/shrt", lambda u, p: Response(400))
         self.assertEqual(self.run_main(), 0)
         (run,) = self.runs("finra")
-        self.assertEqual(run["status"], "teilweise")
-        self.assertIn("Short Interest fehlgeschlagen", run["bemerkung"])
-        self.assertTrue(self.db.rows("finra_short_volumen"))
-        self.assertIn("unvollständig", self.telegram_texts()[0])
+        self.assertEqual(run["status"], "partial")
+        self.assertIn("short interest failed", run["remark"])
+        self.assertTrue(self.db.rows("finra_short_volume"))
+        self.assertIn("incomplete", self.telegram_texts()[0])
 
     def test_failure_is_logged_and_reported(self):
         self.store_lookback_days()
@@ -545,8 +545,8 @@ class FinraMainTest(RunTestCase):
         self.http.route("/biweekly/shrt", lambda u, p: Response(400))
         self.assertEqual(self.run_main(), 1)
         (run,) = self.runs("finra")
-        self.assertEqual((run["status"], run["zeilen"]), ("fehler", 0))
-        self.assertIn("fehlgeschlagen", self.telegram_texts()[0])
+        self.assertEqual((run["status"], run["rows_written"]), ("failed", 0))
+        self.assertIn("failed", self.telegram_texts()[0])
 
 
 # --------------------------------------------------------------------------
@@ -574,7 +574,7 @@ class BackfillFinraTest(RunTestCase):
 
     def test_backfills_both_datasets_as_reconstructed(self):
         self.assertEqual(self.run_backfill(), 0)
-        volume = self.db.rows("finra_short_volumen")
+        volume = self.db.rows("finra_short_volume")
         self.assertEqual({r[0] for r in volume}, set(finra.trading_days(D(2025, 11, 11),
                                                                          D(2025, 11, 18))))
         self.assertEqual({r[1] for r in volume if r[0] == D(2025, 11, 12)}, {"GME", "AMC", "SPY"})
@@ -589,9 +589,9 @@ class BackfillFinraTest(RunTestCase):
                           (D(2025, 11, 14), D(2025, 11, 25))})
         self.assertEqual({r[12] for r in interest}, {1})
         (run,) = self.runs("backfill_finra")
-        self.assertEqual((run["status"], run["datum"]), ("ok", D(2025, 11, 18)))
-        self.assertIn("Short Interest: 3 Stichtage gespeichert, 0 ohne neue Zeilen, "
-                      "0 schon vollständig", run["bemerkung"])
+        self.assertEqual((run["status"], run["collection_date"]), ("ok", D(2025, 11, 18)))
+        self.assertIn("short interest: 3 settlement dates stored, 0 without new rows, "
+                      "0 already complete", run["remark"])
         self.post.assert_not_called()
 
     def test_rerun_without_new_rows_counts_dates_as_unchanged(self):
@@ -599,24 +599,24 @@ class BackfillFinraTest(RunTestCase):
         self.assertEqual(self.run_backfill(), 0)
         second = self.runs("backfill_finra")[-1]
         # SPY is not in the files, so every date is downloaded again
-        self.assertEqual(second["zeilen"], 0)
-        self.assertIn("Short Interest: 0 Stichtage gespeichert, 3 ohne neue Zeilen, "
-                      "0 schon vollständig", second["bemerkung"])
+        self.assertEqual(second["rows_written"], 0)
+        self.assertIn("short interest: 0 settlement dates stored, 3 without new rows, "
+                      "0 already complete", second["remark"])
 
     def test_resumes_without_downloading_stored_days_again(self):
         self.http.route("CNMSshvol20251114", lambda u, p: (_ for _ in ()).throw(
             KeyboardInterrupt()))
         self.assertEqual(self.run_backfill(), 1)
-        self.assertEqual({r[0] for r in self.db.rows("finra_short_volumen")},
+        self.assertEqual({r[0] for r in self.db.rows("finra_short_volume")},
                          {D(2025, 11, 11), D(2025, 11, 12), D(2025, 11, 13)})
-        self.assertEqual(self.runs("backfill_finra")[0]["status"], "fehler")
+        self.assertEqual(self.runs("backfill_finra")[0]["status"], "failed")
         self.post.assert_not_called()               # Ctrl-C is not reported
         self.http.routes.pop(0)
         calls = len(self.http.calls)
         self.assertEqual(self.run_backfill(), 0)
         fetched = [c[0] for c in self.http.calls[calls:]]
         self.assertFalse(any("20251111" in url or "20251113" in url for url in fetched))
-        self.assertEqual(len({r[0] for r in self.db.rows("finra_short_volumen")}), 6)
+        self.assertEqual(len({r[0] for r in self.db.rows("finra_short_volume")}), 6)
 
     def test_rerun_adds_tickers_collected_later_and_skips_complete_dates(self):
         for settlement, records in self.cdn.interest.items():
@@ -639,18 +639,18 @@ class BackfillFinraTest(RunTestCase):
 
     def test_live_rows_are_kept(self):
         live = (D(2025, 11, 12), "GME", Decimal("1"), Decimal("0"), Decimal("2"), "Q", "live", 0)
-        self.db.tables["finra_short_volumen"][(D(2025, 11, 12), "GME")] = live
+        self.db.tables["finra_short_volume"][(D(2025, 11, 12), "GME")] = live
         self.assertEqual(self.run_backfill(), 0)
-        self.assertEqual(self.db.tables["finra_short_volumen"][(D(2025, 11, 12), "GME")], live)
-        self.assertNotIn((D(2025, 11, 12), "AMC"), self.db.tables["finra_short_volumen"])
+        self.assertEqual(self.db.tables["finra_short_volume"][(D(2025, 11, 12), "GME")], live)
+        self.assertNotIn((D(2025, 11, 12), "AMC"), self.db.tables["finra_short_volume"])
 
     def test_missing_day_makes_the_run_partial(self):
         del self.cdn.volume[D(2025, 11, 13)]
         self.assertEqual(self.run_backfill(), 0)
         (run,) = self.runs("backfill_finra")
-        self.assertEqual(run["status"], "teilweise")
-        self.assertIn("2025-11-13", run["bemerkung"])
-        self.assertIn("unvollständig", self.telegram_texts()[0])
+        self.assertEqual(run["status"], "partial")
+        self.assertIn("2025-11-13", run["remark"])
+        self.assertIn("incomplete", self.telegram_texts()[0])
 
     def test_from_after_to_is_rejected(self):
         with self.assertRaises(SystemExit):

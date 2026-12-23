@@ -46,7 +46,7 @@ SQL_OPERATORS = {"=": "=", "!=": "<>", ">": ">", ">=": ">=", "<": "<", "<=": "<=
 class QueryError(ValueError):
     """A request the browser cannot answer (unknown table or column, bad value).
 
-    The message is German and shown to the user as is.
+    The message is shown to the user as is.
     """
 
 
@@ -71,11 +71,11 @@ class Column:
     def kind(self):
         t = self.data_type.lower()
         if t in NUMERIC_TYPES:
-            return "zahl"
+            return "number"
         if t in DATE_TYPES:
-            return "datum"
+            return "date"
         if t in DATETIME_TYPES:
-            return "zeit"
+            return "datetime"
         return "text"
 
 
@@ -89,7 +89,7 @@ class Table:
         for col in self.columns:
             if col.name == name:
                 return col
-        raise QueryError(f"Unbekannte Spalte '{name}' in Tabelle '{self.name}'.")
+        raise QueryError(f"Unknown column '{name}' in table '{self.name}'.")
 
     @property
     def column_names(self):
@@ -104,7 +104,7 @@ class Schema:
         try:
             return self.tables[name]
         except KeyError:
-            raise QueryError(f"Unbekannte Tabelle '{name}'.") from None
+            raise QueryError(f"Unknown table '{name}'.") from None
 
     def has(self, table, *columns):
         t = self.tables.get(table)
@@ -161,6 +161,7 @@ class Condition:
 
 
 FILTER_RE = re.compile(r"^(>=|<=|!=|=|>|<)\s*(.*)$", re.S)
+THOUSANDS_RE = re.compile(r"[+-]?[1-9][0-9]{0,2}(,[0-9]{3})+(\.[0-9]*)?")
 
 
 def parse_filter(column, text):
@@ -170,26 +171,27 @@ def parse_filter(column, text):
       GME        text columns: contains (case-insensitive); others: equals
       =GME       equals;  != not equal;  >, >=, <, <= compare
       a..b       range from a to b (both included)
-      leer       empty (NULL);  !leer  not empty
+      empty      empty (NULL);  !empty  not empty
+    Numbers: 1,234.5 (period = decimal point, commas only between thousands)
     """
     text = (text or "").strip()
     if not text:
         return None
     lowered = text.lower()
-    if lowered == "leer":
+    if lowered == "empty":
         return Condition(column.name, "null")
-    if lowered == "!leer":
+    if lowered == "!empty":
         return Condition(column.name, "notnull")
     match = FILTER_RE.match(text)
     if match:
         op, raw = match.group(1), match.group(2).strip()
         if not raw:
-            raise QueryError(f"Filter für '{column.name}': nach '{op}' fehlt ein Wert.")
+            raise QueryError(f"Filter for '{column.name}': a value is missing after '{op}'.")
         return Condition(column.name, op, convert_value(column, raw))
     if ".." in text:
         low, high = (part.strip() for part in text.split("..", 1))
         if not low or not high:
-            raise QueryError(f"Filter für '{column.name}': Bereich braucht die Form a..b.")
+            raise QueryError(f"Filter for '{column.name}': a range needs the form a..b.")
         return Condition(column.name, "between", convert_value(column, low),
                          convert_value(column, high))
     if column.kind == "text":
@@ -200,24 +202,27 @@ def parse_filter(column, text):
 def convert_value(column, raw):
     """Check and convert a filter value for the column's type."""
     kind = column.kind
+    if kind == "number" and "," in raw and not THOUSANDS_RE.fullmatch(raw):
+        raise QueryError(f"Filter for '{column.name}': '{raw}' has a misplaced comma. Use a period as"
+                         " the decimal point (0.5) and commas only between thousands (1,000).")
     try:
-        if kind == "zahl":
-            value = Decimal(raw.replace(",", "."))
+        if kind == "number":
+            value = Decimal(raw.replace(",", ""))
             if not value.is_finite():
                 raise InvalidOperation
             return value
-        if kind == "datum":
+        if kind == "date":
             return date.fromisoformat(raw)
-        if kind == "zeit":
+        if kind == "datetime":
             if len(raw) == 10:
                 return datetime.fromisoformat(raw + " 00:00:00")
             return datetime.fromisoformat(raw.replace("T", " "))
     except (InvalidOperation, ValueError):
-        expected = {"zahl": "keine Zahl", "datum": "kein Datum (JJJJ-MM-TT)",
-                    "zeit": "keine Zeit (JJJJ-MM-TT [HH:MM[:SS]])"}[kind]
-        raise QueryError(f"Filter für '{column.name}': '{raw}' ist {expected}.") from None
+        expected = {"number": "not a number", "date": "not a date (YYYY-MM-DD)",
+                    "datetime": "not a time (YYYY-MM-DD [HH:MM[:SS]])"}[kind]
+        raise QueryError(f"Filter for '{column.name}': '{raw}' is {expected}.") from None
     if len(raw) > 200:
-        raise QueryError(f"Filter für '{column.name}' ist zu lang.")
+        raise QueryError(f"Filter for '{column.name}' is too long.")
     return raw
 
 
@@ -247,7 +252,7 @@ def where_clause(table, conditions):
         elif cond.op == "notnull":
             parts.append(f"{col} IS NOT NULL")
         else:
-            raise QueryError(f"Unbekannter Filter '{cond.op}'.")
+            raise QueryError(f"Unknown filter '{cond.op}'.")
     if not parts:
         return "", []
     return " WHERE " + " AND ".join(parts), params
@@ -259,10 +264,10 @@ def where_clause(table, conditions):
 
 def default_sort(table):
     """Newest first: the first primary-key column, descending for dates,
-    times and numbers (e.g. sammel_lauf.id), else the first column ascending."""
+    times and numbers (e.g. collector_run.id), else the first column ascending."""
     if table.primary_key:
         first = table.column(table.primary_key[0])
-        return first.name, ("desc" if first.kind in ("datum", "zeit", "zahl") else "asc")
+        return first.name, ("desc" if first.kind in ("date", "datetime", "number") else "asc")
     return table.columns[0].name, "asc"
 
 
@@ -274,7 +279,7 @@ def order_clause(table, sort=None, direction=None):
         direction = direction or default_dir
     direction = (direction or "asc").lower()
     if direction not in ("asc", "desc"):
-        raise QueryError("Sortierrichtung muss 'asc' oder 'desc' sein.")
+        raise QueryError("Sort direction must be 'asc' or 'desc'.")
     keys = [f"{quote_ident(sort)} {direction.upper()}"]
     # The rest of the primary key keeps the order stable across pages.
     keys += [f"{quote_ident(c)} ASC" for c in table.primary_key if c != sort]
@@ -293,7 +298,7 @@ def build_select(schema, table_name, conditions=(), sort=None, direction=None,
     if limit is not None:
         limit, offset = int(limit), int(offset)
         if limit < 1 or offset < 0:
-            raise QueryError("Ungültige Seite.")
+            raise QueryError("Invalid page.")
         sql += " LIMIT %s OFFSET %s"
         params = params + [limit, offset]
     return sql, params, sort, direction
@@ -395,12 +400,12 @@ def ro_settings(config):
     """Connection settings of the read-only account from the .env values."""
     user = (config.get("RO_DB_USER") or "").strip()
     if not user:
-        raise ConfigError("RO_DB_USER ist in .env nicht gesetzt: das Cockpit liest die "
-                          "Datenbank nur mit einem eigenen Nur-Lese-Konto (siehe README).")
+        raise ConfigError("RO_DB_USER is not set in .env: the cockpit reads the database "
+                          "only with its own read-only account (see the README).")
     try:
         port = int(config.get("RO_DB_PORT") or 3306)
     except ValueError:
-        raise ConfigError("RO_DB_PORT in .env ist keine Zahl.") from None
+        raise ConfigError("RO_DB_PORT in .env is not a number.") from None
     return {
         "host": config.get("RO_DB_HOST") or "localhost",
         "port": port,
@@ -425,9 +430,9 @@ def connect(config, statement_seconds=STATEMENT_SECONDS, cursorclass=None):
             extra = disallowed_privileges([row[0] for row in cur.fetchall()])
             if extra:
                 raise NotReadOnlyError(
-                    f"Das Konto '{settings['user']}' darf mehr als lesen "
-                    f"({', '.join(sorted(extra))}). Das Cockpit braucht ein Konto nur mit "
-                    "SELECT (siehe README).")
+                    f"The account '{settings['user']}' may do more than read "
+                    f"({', '.join(sorted(extra))}). The cockpit needs an account with "
+                    "SELECT only (see the README).")
             cur.execute("SET SESSION TRANSACTION READ ONLY")
             try:
                 # MariaDB only; MySQL has no such variable (ignored there).

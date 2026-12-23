@@ -1,7 +1,7 @@
 """Pi-Cockpit: a small web app for the headless Pi of this project.
 
 Three functions, nothing else:
-  * Status: the collectors' latest runs (sammel_lauf), missing runs, disk,
+  * Status: the collectors' latest runs (collector_run), missing runs, disk,
     database size, CPU temperature, uptime and the latest backup;
   * Jobs: start one of the fixed jobs of cockpit_jobs.JOBS (exactly as cron
     does) and follow its output;
@@ -42,34 +42,34 @@ CONFIG_KEYS = ("RO_DB_USER", "RO_DB_PASSWORD", "RO_DB_HOST", "RO_DB_PORT", "BACK
 TICKER_ROWS = 30
 # One section per table on the ticker page: (key, title, table, date column, columns).
 TICKER_SECTIONS = (
-    ("reddit", "Reddit (ApeWisdom)", "daten_sammlung", "Date",
-     ("Date", "Rang", "Mentions", "Upvotes", "rank_24h_ago", "mentions_24h_ago", "Name")),
-    ("kurse", "Kurse", "kurs_taeglich", "Date",
-     ("Date", "quelle", "open_", "high_", "low_", "close_", "volume", "vwap", "trades",
-      "rekonstruiert")),
-    ("leihe", "Leihe (IBKR)", "leihe_snapshot", "Date",
-     ("Date", "slot", "in_datei", "verfuegbar", "verfuegbar_mehr", "gebuehr_pct",
-      "rebate_pct", "datei_stand_et")),
-    ("short_volumen", "FINRA Short-Volumen", "finra_short_volumen", "Date",
-     ("Date", "short_volumen", "short_exempt_volumen", "gesamt_volumen", "markt",
-      "rekonstruiert")),
-    ("short_interest", "FINRA Short Interest", "finra_short_interest", "stichtag",
-     ("stichtag", "short_interest", "short_interest_vorher", "avg_tagesvolumen",
-      "days_to_cover", "markt", "veroeffentlicht", "rekonstruiert")),
-    ("aktien", "Aktienanzahl (Massive)", "aktien_snapshot", "Date",
-     ("Date", "aktien", "aktien_gewichtet", "market_cap", "typ", "gelistet_seit")),
-    ("mcap", "Marktkapitalisierung (rekonstruiert)", "mcap_rekonstruiert", "Date",
-     ("Date", "methode", "aktien", "kurs", "market_cap", "split_korrigiert")),
-    ("massnahmen", "Splits und Dividenden", "kapitalmassnahme", "stichtag",
-     ("stichtag", "art", "split_von", "split_zu", "betrag", "waehrung", "quelle")),
+    ("reddit", "Reddit (ApeWisdom)", "apewisdom_daily", "Date",
+     ("Date", "Rank", "Mentions", "Upvotes", "rank_24h_ago", "mentions_24h_ago", "Name")),
+    ("prices", "Prices", "price_daily", "Date",
+     ("Date", "source", "open_", "high_", "low_", "close_", "volume", "vwap", "trades",
+      "reconstructed")),
+    ("borrow", "Borrow (IBKR)", "borrow_snapshot", "Date",
+     ("Date", "slot", "in_file", "available", "available_capped", "fee_pct",
+      "rebate_pct", "file_time_et")),
+    ("short_volume", "FINRA short volume", "finra_short_volume", "Date",
+     ("Date", "short_volume", "short_exempt_volume", "total_volume", "market",
+      "reconstructed")),
+    ("short_interest", "FINRA short interest", "finra_short_interest", "settlement_date",
+     ("settlement_date", "short_interest", "short_interest_prev", "avg_daily_volume",
+      "days_to_cover", "market", "published", "reconstructed")),
+    ("shares", "Share counts (Massive)", "shares_snapshot", "Date",
+     ("Date", "shares", "shares_weighted", "market_cap", "ticker_type", "list_date")),
+    ("mcap", "Market cap (reconstructed)", "mcap_reconstructed", "Date",
+     ("Date", "method", "shares", "close_price", "market_cap", "split_corrected")),
+    ("corporate_actions", "Splits and dividends", "corporate_action", "effective_date",
+     ("effective_date", "kind", "split_from", "split_to", "amount", "currency", "source")),
 )
 TICKER_MAX = 10
 
-SUGGEST_SQL = """SELECT DISTINCT Ticker FROM daten_sammlung WHERE Ticker LIKE %s
+SUGGEST_SQL = """SELECT DISTINCT Ticker FROM apewisdom_daily WHERE Ticker LIKE %s
     ORDER BY Ticker LIMIT 20"""
-TOP_SQL = """SELECT Ticker, Rang, Mentions, Name FROM daten_sammlung
-    WHERE Date = (SELECT MAX(Date) FROM daten_sammlung) ORDER BY Rang LIMIT 30"""
-CIK_SQL = "SELECT cik FROM ticker_cik WHERE Ticker = %s ORDER BY gueltig_ab DESC LIMIT 1"
+TOP_SQL = """SELECT Ticker, `Rank`, Mentions, Name FROM apewisdom_daily
+    WHERE Date = (SELECT MAX(Date) FROM apewisdom_daily) ORDER BY `Rank` LIMIT 30"""
+CIK_SQL = "SELECT cik FROM ticker_cik WHERE Ticker = %s ORDER BY valid_from DESC LIMIT 1"
 
 
 def load_config(env_file=PROJECT_DIR / ".env", environ=None):
@@ -105,11 +105,11 @@ def fail(code, message):
 
 @app.exception_handler(HTTPException)
 async def http_error(request, exc):
-    return JSONResponse({"fehler": exc.detail}, status_code=exc.status_code)
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
 
 
 class Database:
-    """A read-only session; DB problems become HTTP errors with a German text."""
+    """A read-only session; DB problems become HTTP errors with a readable text."""
 
     def __init__(self, statement_seconds=db.STATEMENT_SECONDS, cursorclass=None):
         self.statement_seconds = statement_seconds
@@ -122,14 +122,14 @@ class Database:
         except (db.ConfigError, db.NotReadOnlyError) as exc:
             fail(503, str(exc))
         except Exception as exc:
-            fail(503, f"Datenbank nicht erreichbar: {type(exc).__name__}: {exc}")
+            fail(503, f"Database not reachable: {type(exc).__name__}: {exc}")
         return self.conn
 
     def __exit__(self, exc_type, exc, tb):
         if self.conn is not None:
             self.conn.close()
         if exc is not None and not isinstance(exc, (HTTPException, db.QueryError)):
-            fail(503, f"Datenbankfehler: {type(exc).__name__}: {exc}")
+            fail(503, f"Database error: {type(exc).__name__}: {exc}")
         return False
 
 
@@ -170,21 +170,21 @@ def api_status():
     now = datetime.now(status.BERLIN)
     overview = jobs.job_overview()
     running = {j["id"] for j in overview if j["pids"]}
-    result = {"system": status.system_status(), "jobs": None, "laeufe": [],
-              "db_groesse": None, "db_fehler": None}
+    result = {"system": status.system_status(), "jobs": None, "runs": [],
+              "db_size": None, "db_error": None}
     names = status.scan_backups(status.backup_dir(CONFIG))
     result["backup"] = status.backup_state(names or [], now, "backup" in running)
     if names is None:
-        result["backup"]["hinweis"] = f"Backup-Ordner {status.backup_dir(CONFIG)} fehlt"
+        result["backup"]["hint"] = f"backup folder {status.backup_dir(CONFIG)} missing"
     try:
         with Database() as conn, conn.cursor() as cur:
             recent, latest = status.read_runs(cur, now)
-            result["db_groesse"] = status.database_size(cur)
+            result["db_size"] = status.database_size(cur)
     except HTTPException as exc:
-        result["db_fehler"] = exc.detail
+        result["db_error"] = exc.detail
         return result
     result["jobs"] = status.jobs_status(status.runs_by_job(recent, latest), now, running)
-    result["laeufe"] = [status.run_view(r) for r in recent]
+    result["runs"] = [status.run_view(r) for r in recent]
     return result
 
 
@@ -197,17 +197,17 @@ def check_same_origin(request: Request):
     (which a foreign page cannot send without CORS, which the app never
     allows) and, if the browser sends one, an Origin of this host."""
     if request.headers.get("x-cockpit") != "1":
-        fail(403, "Anfrage nicht vom Cockpit.")
+        fail(403, "Request not from the cockpit.")
     origin = request.headers.get("origin")
     # Behind `tailscale serve` the page's host may arrive as X-Forwarded-Host.
     hosts = {request.headers.get("host"), request.headers.get("x-forwarded-host")}
     if origin and origin.split("://", 1)[-1].rstrip("/") not in hosts:
-        fail(403, "Anfrage von fremder Seite.")
+        fail(403, "Request from a foreign page.")
 
 
 @app.get("/api/jobs")
 def api_jobs():
-    return {"jobs": jobs.job_overview(), "laeufe": RUNNER.recent()}
+    return {"jobs": jobs.job_overview(), "runs": RUNNER.recent()}
 
 
 @app.post("/api/jobs/{job_id}/start")
@@ -220,7 +220,7 @@ def api_start(job_id: str, request: Request):
     except jobs.AlreadyRunning as exc:
         fail(409, str(exc))
     except OSError as exc:
-        fail(500, f"Start fehlgeschlagen: {exc}")
+        fail(500, f"Start failed: {exc}")
 
 
 @app.get("/api/runs/{run_id}")
@@ -240,7 +240,7 @@ def rows_view(cursor):
 
 
 def table_info(table):
-    return [{"name": c.name, "typ": c.data_type, "art": c.kind,
+    return [{"name": c.name, "type": c.data_type, "kind": c.kind,
              "pk": c.name in table.primary_key} for c in table.columns]
 
 
@@ -252,9 +252,9 @@ def api_tables():
         for name in sorted(schema.tables):
             sql, params = db.build_count(schema, name)
             cur.execute(sql, params)
-            tables.append({"name": name, "zeilen": cur.fetchone()[0],
-                           "spalten": len(schema.tables[name].columns)})
-    return {"tabellen": tables}
+            tables.append({"name": name, "rows": cur.fetchone()[0],
+                           "columns": len(schema.tables[name].columns)})
+    return {"tables": tables}
 
 
 def table_request(schema, name, request):
@@ -283,8 +283,8 @@ def api_table(name: str, request: Request, page: int = 1, size: int = db.PAGE_SI
         total = cur.fetchone()[0]
         cur.execute(sql, params)
         rows = rows_view(cur)
-    return {"tabelle": name, "spalten": table_info(table), "zeilen": rows, "gesamt": total,
-            "seite": page, "groesse": size, "sort": sort, "dir": direction}
+    return {"table": name, "columns": table_info(table), "rows": rows, "total": total,
+            "page": page, "size": size, "sort": sort, "dir": direction}
 
 
 @app.get("/api/tables/{name}/csv")
@@ -339,7 +339,7 @@ def api_table_csv(name: str, request: Request):
 def clean_ticker(symbol):
     symbol = (symbol or "").strip().upper()
     if not symbol or len(symbol) > TICKER_MAX:
-        fail(400, f"Ungültiger Ticker '{symbol}'.")
+        fail(400, f"Invalid ticker '{symbol}'.")
     return symbol
 
 
@@ -357,29 +357,29 @@ def ticker_sections(cur, schema, symbol):
         rows = rows_view(cur)
         count_sql, count_params = db.build_count(schema, table_name, cond)
         cur.execute(count_sql, count_params)
-        sections.append({"key": key, "titel": title, "tabelle": table_name,
-                         "spalten": columns, "arten": [table.column(c).kind for c in columns],
-                         "zeilen": rows, "gesamt": cur.fetchone()[0]})
-    if schema.has("ticker_cik", "Ticker", "cik") and schema.has("edgar_aktien", "cik"):
+        sections.append({"key": key, "title": title, "table": table_name,
+                         "columns": columns, "kinds": [table.column(c).kind for c in columns],
+                         "rows": rows, "total": cur.fetchone()[0]})
+    if schema.has("ticker_cik", "Ticker", "cik") and schema.has("edgar_shares", "cik"):
         cur.execute(CIK_SQL, (symbol,))
         found = cur.fetchone()
         if found:
             cik = found[0]
-            columns = ["stichtag", "konzept", "wert", "eingereicht", "formular"]
-            table = schema.table("edgar_aktien")
+            columns = ["period_end", "concept", "shares", "filed", "form"]
+            table = schema.table("edgar_shares")
             columns = [c for c in columns if c in table.column_names]
             cond = [db.Condition("cik", "=", cik)]
-            sql, params, _, _ = db.build_select(schema, "edgar_aktien", cond, "eingereicht",
+            sql, params, _, _ = db.build_select(schema, "edgar_shares", cond, "filed",
                                                 "desc", limit=TICKER_ROWS, columns=columns)
             cur.execute(sql, params)
             rows = rows_view(cur)
-            count_sql, count_params = db.build_count(schema, "edgar_aktien", cond)
+            count_sql, count_params = db.build_count(schema, "edgar_shares", cond)
             cur.execute(count_sql, count_params)
-            sections.append({"key": "edgar", "titel": f"SEC-EDGAR-Aktienzahlen (CIK {cik})",
-                             "tabelle": "edgar_aktien", "filter": {"cik": f"={cik}"},
-                             "spalten": columns,
-                             "arten": [table.column(c).kind for c in columns],
-                             "zeilen": rows, "gesamt": cur.fetchone()[0]})
+            sections.append({"key": "edgar", "title": f"SEC EDGAR share counts (CIK {cik})",
+                             "table": "edgar_shares", "filter": {"cik": f"={cik}"},
+                             "columns": columns,
+                             "kinds": [table.column(c).kind for c in columns],
+                             "rows": rows, "total": cur.fetchone()[0]})
     return sections
 
 
@@ -389,7 +389,7 @@ def api_ticker(symbol: str):
     with Database() as conn, conn.cursor() as cur:
         schema = db.load_schema(cur)
         sections = ticker_sections(cur, schema, symbol)
-    return {"ticker": symbol, "abschnitte": sections}
+    return {"ticker": symbol, "sections": sections}
 
 
 @app.get("/api/tickers")
@@ -398,7 +398,7 @@ def api_tickers(q: str = ""):
     with Database() as conn, conn.cursor() as cur:
         if q:
             cur.execute(SUGGEST_SQL, (db.like_pattern(q)[1:],))
-            return {"treffer": [r[0] for r in cur.fetchall()]}
+            return {"matches": [r[0] for r in cur.fetchall()]}
         cur.execute(TOP_SQL)
-        return {"top": [{"ticker": r[0], "rang": r[1], "mentions": r[2], "name": r[3]}
+        return {"top": [{"ticker": r[0], "rank": r[1], "mentions": r[2], "name": r[3]}
                         for r in cur.fetchall()]}

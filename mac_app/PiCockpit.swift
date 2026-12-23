@@ -6,8 +6,8 @@
 // switched it on: if Tailscale was on already, it stays on (SSH to the Pi and
 // other things may use it).
 //
-// Where the Pi is: asked once at the first launch (and via "Pi-Adresse
-// ändern …"), stored in the app's defaults (local.apewisdom.pi-cockpit):
+// Where the Pi is: asked once at the first launch (and via "Change Pi
+// Address …"), stored in the app's defaults (local.apewisdom.pi-cockpit):
 //   PiHostName    Tailscale machine name of the Pi; the web app is then
 //                 https://<its MagicDNS name>/, looked up in `tailscale status --json`.
 //   CockpitURL    or a fixed URL of the web app instead (wins over PiHostName).
@@ -54,6 +54,12 @@ final class Tailscale {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cli)
         process.arguments = args
+        // The Mac App Store build of Tailscale.app's binary acts as the CLI only
+        // when it sees a terminal (TERM) or TAILSCALE_BE_CLI=1; started from the
+        // Dock there is no terminal, and it would try to start its GUI instead.
+        var environment = ProcessInfo.processInfo.environment
+        environment["TAILSCALE_BE_CLI"] = "1"
+        process.environment = environment
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("pi-cockpit-\(UUID().uuidString).out")
         FileManager.default.createFile(atPath: tmp.path, contents: nil)
@@ -214,12 +220,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 }
             }
             guard let ts = tailscale ?? Tailscale() else {
-                showMessage("Tailscale nicht gefunden",
-                            "Das Tailscale-Programm fehlt. Erwartet unter \(cliCandidates[0]).")
+                showMessage("Tailscale not found",
+                            "The Tailscale program is missing. Expected at \(cliCandidates[0]).")
                 return
             }
             tailscale = ts
-            showMessage("Tailscale wird eingeschaltet …", nil, spinner: true)
+            showMessage("Switching Tailscale on …", nil, spinner: true)
             if ts.backendState() == nil {
                 // The CLI needs the Tailscale app (its network extension) running.
                 log("Tailscale does not answer; opening \(tailscaleAppPath)")
@@ -236,15 +242,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 return s
             }
             guard let current = state else {
-                showMessage("Tailscale antwortet nicht",
-                            "Die Tailscale-App ließ sich nicht erreichen oder wurde nicht fertig mit dem Verbinden. "
-                            + "Ist sie installiert und gestartet?")
+                showMessage("Tailscale does not answer",
+                            "The Tailscale app could not be reached or did not finish connecting. "
+                            + "Is it installed and running?")
                 return
             }
             log("Tailscale state at start: \(current)")
             if current == "NeedsLogin" || current == "NeedsMachineAuth" {
-                showMessage("Tailscale ist nicht angemeldet",
-                            "Bitte einmal in der Tailscale-App anmelden und dann erneut versuchen.")
+                showMessage("Tailscale is not logged in",
+                            "Please log in once in the Tailscale app and then try again.")
                 return
             }
             if current == "Stopped" {
@@ -252,26 +258,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 let result = ts.up()
                 log("tailscale up: \(result.ok ? "ok" : result.output)")
                 if waitFor(seconds: 30, { ts.backendState() == "Running" ? true : nil }) == nil {
-                    showMessage("Tailscale ließ sich nicht einschalten", result.output)
+                    showMessage("Tailscale could not be switched on", result.output)
                     return
                 }
             }
             let piHost = settings.string(forKey: "PiHostName") ?? ""
             let configured = settings.string(forKey: "CockpitURL").flatMap { URL(string: $0) }
             guard let url = configured ?? cockpitURL(status: ts.status(), piHost: piHost) else {
-                showMessage("Adresse des Pi unbekannt",
-                            "Kein Gerät „\(piHost)“ im Tailnet gefunden. Stimmt der Name des Pi in Tailscale?",
+                showMessage("Address of the Pi unknown",
+                            "No device “\(piHost)” found in the tailnet. Is the Pi's name in Tailscale right?",
                             changeAddress: true)
                 return
             }
             cockpit = url
-            showMessage("Verbinde mit dem Pi …", url.absoluteString, spinner: true)
+            showMessage("Connecting to the Pi …", url.absoluteString, spinner: true)
             let reached = waitFor(seconds: 45) { self.addressChanged ? false : (ping(url) ? true : nil) }
             if addressChanged { return }
             if reached == nil {
-                showMessage("Der Pi ist nicht erreichbar",
-                            "Unter \(url.absoluteString) antwortet das Pi-Cockpit nicht. Läuft der Pi? "
-                            + "Auf dem Pi prüfen: systemctl status 'cockpit@*' und tailscale serve status.",
+                showMessage("The Pi cannot be reached",
+                            "The Pi-Cockpit does not answer at \(url.absoluteString). Is the Pi running? "
+                            + "Check on the Pi: systemctl status 'cockpit@*' and tailscale serve status.",
                             changeAddress: true)
                 return
             }
@@ -290,17 +296,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// it in the app's defaults. Returns false when cancelled.
     func askForAddress(firstLaunch: Bool) -> Bool {
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        field.placeholderString = "Name des Pi in Tailscale"
+        field.placeholderString = "Name of the Pi in Tailscale"
         field.stringValue = settings.string(forKey: "CockpitURL") ?? settings.string(forKey: "PiHostName") ?? ""
         var hint = ""
         while true {
             let panel = NSAlert()
-            panel.messageText = firstLaunch ? "Welcher Pi?" : "Pi-Adresse ändern"
-            panel.informativeText = "Der Name des Pi in Tailscale (wie in der Tailscale-App angezeigt) oder "
-                + "die volle Adresse des Pi-Cockpits (https://…). Wird nur einmal gefragt." + hint
+            panel.messageText = firstLaunch ? "Which Pi?" : "Change Pi Address"
+            panel.informativeText = "The name of the Pi in Tailscale (as the Tailscale app shows it) or "
+                + "the full address of the Pi-Cockpit (https://…). Asked only once." + hint
             panel.accessoryView = field
-            panel.addButton(withTitle: "Speichern")
-            panel.addButton(withTitle: firstLaunch ? "Beenden" : "Abbrechen")
+            panel.addButton(withTitle: "Save")
+            panel.addButton(withTitle: firstLaunch ? "Quit" : "Cancel")
             panel.window.initialFirstResponder = field
             guard panel.runModal() == .alertFirstButtonReturn else { return false }
             let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -317,9 +323,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// IP addresses are refused: the certificate of `tailscale serve` only
     /// covers the Pi's MagicDNS name.
     func storeAddress(_ text: String) throws -> String {
-        let ipHint = AddressError(hint: "„\(text)“ ist eine IP-Adresse. Bitte den Namen des Pi in Tailscale "
-            + "eingeben: das Pi-Cockpit ist nur unter diesem Namen erreichbar, nicht unter der IP.")
-        let invalid = AddressError(hint: "„\(text)“ ist kein gültiger Name und keine Adresse.")
+        let ipHint = AddressError(hint: "“\(text)” is an IP address. Please enter the name of the Pi in "
+            + "Tailscale: the Pi-Cockpit can only be reached under that name, not under the IP.")
+        let invalid = AddressError(hint: "“\(text)” is neither a valid name nor an address.")
         let lowered = text.lowercased()
         var url: URL?
         if isIPAddress(text) {
@@ -379,15 +385,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         log(title + (detail.map { ": " + $0 } ?? ""))
         let detailHTML = detail.map { "<p>\(htmlEscape($0))</p>" } ?? ""
         let change = changeAddress
-            ? "<button onclick=\"webkit.messageHandlers.cockpit.postMessage('address')\">Pi-Adresse ändern …</button>"
+            ? "<button onclick=\"webkit.messageHandlers.cockpit.postMessage('address')\">Change Pi Address …</button>"
             : ""
         let actions = spinner ? "<div class=spin></div>" : """
-            <p><button onclick="webkit.messageHandlers.cockpit.postMessage('retry')">Erneut versuchen</button>
+            <p><button onclick="webkit.messageHandlers.cockpit.postMessage('retry')">Try Again</button>
             \(change)
-            <button onclick="webkit.messageHandlers.cockpit.postMessage('quit')">Beenden</button></p>
+            <button onclick="webkit.messageHandlers.cockpit.postMessage('quit')">Quit</button></p>
             """
         let html = """
-            <!DOCTYPE html><html lang=de><meta charset=utf-8><meta name=color-scheme content="light dark">
+            <!DOCTYPE html><html lang=en><meta charset=utf-8><meta name=color-scheme content="light dark">
             <style>
             body{font:15px -apple-system,sans-serif;display:flex;align-items:center;justify-content:center;
                  height:90vh;margin:0;text-align:center}
@@ -429,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let nsError = error as NSError
         // Cancelled loads and downloads that replaced a navigation are no failures.
         if nsError.code == NSURLErrorCancelled || nsError.domain == "WebKitErrorDomain" { return }
-        showMessage("Verbindung zum Pi verloren", error.localizedDescription)
+        showMessage("Connection to the Pi lost", error.localizedDescription)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -489,7 +495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        alert("Download fehlgeschlagen", error.localizedDescription)
+        alert("Download failed", error.localizedDescription)
     }
 
     // MARK: JavaScript dialogs
@@ -506,7 +512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         panel.messageText = "Pi-Cockpit"
         panel.informativeText = message
         panel.addButton(withTitle: "OK")
-        panel.addButton(withTitle: "Abbrechen")
+        panel.addButton(withTitle: "Cancel")
         completionHandler(panel.runModal() == .alertFirstButtonReturn)
     }
 
@@ -531,37 +537,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        let address = NSMenuItem(title: "Pi-Adresse ändern …", action: #selector(changeAddress(_:)),
+        let address = NSMenuItem(title: "Change Pi Address …", action: #selector(changeAddress(_:)),
                                  keyEquivalent: "")
         address.target = self
         appMenu.addItem(address)
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Pi-Cockpit beenden", action: #selector(NSApplication.terminate(_:)),
+        appMenu.addItem(withTitle: "Quit Pi-Cockpit", action: #selector(NSApplication.terminate(_:)),
                         keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
 
         let editItem = NSMenuItem()
-        let edit = NSMenu(title: "Bearbeiten")
-        edit.addItem(withTitle: "Ausschneiden", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "Kopieren", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "Einsetzen", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: "Alles auswählen", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = edit
         main.addItem(editItem)
 
         let viewItem = NSMenuItem()
-        let view = NSMenu(title: "Darstellung")
-        let reload = NSMenuItem(title: "Neu laden", action: #selector(reload(_:)), keyEquivalent: "r")
+        let view = NSMenu(title: "View")
+        let reload = NSMenuItem(title: "Reload", action: #selector(reload(_:)), keyEquivalent: "r")
         reload.target = self
         view.addItem(reload)
         viewItem.submenu = view
         main.addItem(viewItem)
 
         let windowItem = NSMenuItem()
-        let windowMenu = NSMenu(title: "Fenster")
-        windowMenu.addItem(withTitle: "Schließen", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        windowMenu.addItem(withTitle: "Im Dock ablegen", action: #selector(NSWindow.performMiniaturize(_:)),
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)),
                            keyEquivalent: "m")
         windowItem.submenu = windowMenu
         main.addItem(windowItem)

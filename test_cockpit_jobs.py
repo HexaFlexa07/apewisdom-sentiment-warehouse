@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cockpit_jobs as jobs  # noqa: E402
 
-PROJECT = Path("/home/<user>/projekt")
+PROJECT = Path("/home/<user>/project")
 
 
 def paths(run_dir):
@@ -40,30 +40,30 @@ class AllowlistTest(unittest.TestCase):
         self.assertEqual(
             {job.id: (job.script, job.args, job.interpreter) for job in jobs.JOBS},
             {"apewisdom": ("ApeWisdom.py", (), "venv"),
-             "leihe_1605": ("leihe.py", ("--slot", "1605"), "venv"),
-             "leihe_2145": ("leihe.py", ("--slot", "2145"), "venv"),
+             "borrow_1605": ("borrow.py", ("--slot", "1605"), "venv"),
+             "borrow_2145": ("borrow.py", ("--slot", "2145"), "venv"),
              "finra": ("finra.py", (), "venv"),
-             "marktdaten": ("marktdaten.py", (), "venv"),
-             "aktien": ("aktien.py", (), "venv"),
+             "market_data": ("market_data.py", (), "venv"),
+             "shares": ("shares.py", (), "venv"),
              "backup": ("backup.py", (), "system")})
 
     def test_no_backfill_buttons(self):
         self.assertFalse([j for j in jobs.JOBS if "backfill" in j.script])
 
     def test_unknown_job_is_refused(self):
-        for job_id in ("backfill_kurse", "../backup", "backup.py", "", "apewisdom --date x"):
+        for job_id in ("backfill_prices", "../backup", "backup.py", "", "apewisdom --date x"):
             with self.subTest(job_id=job_id), self.assertRaises(jobs.UnknownJob):
                 jobs.get_job(job_id)
 
     def test_commands_match_the_crontab(self):
         p = paths("/tmp/x")
         self.assertEqual(jobs.command(jobs.get_job("apewisdom"), p),
-                         ["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/ApeWisdom.py"])
-        self.assertEqual(jobs.command(jobs.get_job("leihe_2145"), p),
-                         ["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/leihe.py",
+                         ["/home/<user>/project/venv/bin/python3", "/home/<user>/project/ApeWisdom.py"])
+        self.assertEqual(jobs.command(jobs.get_job("borrow_2145"), p),
+                         ["/home/<user>/project/venv/bin/python3", "/home/<user>/project/borrow.py",
                           "--slot", "2145"])
         self.assertEqual(jobs.command(jobs.get_job("backup"), p),
-                         ["/usr/bin/python3", "/home/<user>/projekt/backup.py"])
+                         ["/usr/bin/python3", "/home/<user>/project/backup.py"])
 
     def test_cron_environment_drops_the_apps_settings(self):
         env = jobs.cron_environment({"HOME": "/home/<user>", "USER": "<user>", "PATH": "/opt/x:/usr/bin",
@@ -76,7 +76,7 @@ class AllowlistTest(unittest.TestCase):
 class MatchTest(unittest.TestCase):
     def test_cron_app_and_terminal_starts_are_recognised(self):
         apewisdom = jobs.get_job("apewisdom")
-        for argv in (["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/ApeWisdom.py"],
+        for argv in (["/home/<user>/project/venv/bin/python3", "/home/<user>/project/ApeWisdom.py"],
                      ["python3", "ApeWisdom.py"],
                      ["/usr/bin/python3", "-u", "./ApeWisdom.py"],
                      ["/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/"
@@ -86,20 +86,20 @@ class MatchTest(unittest.TestCase):
 
     def test_other_processes_do_not_count(self):
         apewisdom = jobs.get_job("apewisdom")
-        for argv in (["/bin/sh", "-c", "/home/<user>/projekt/venv/bin/python3 ApeWisdom.py >> cron.log"],
+        for argv in (["/bin/sh", "-c", "/home/<user>/project/venv/bin/python3 ApeWisdom.py >> cron.log"],
                      ["nano", "ApeWisdom.py"],
                      ["tail", "-f", "cron.log"],
-                     ["python3", "leihe.py", "--slot", "1605"],
+                     ["python3", "borrow.py", "--slot", "1605"],
                      ["python3"]):
             with self.subTest(argv=argv):
                 self.assertFalse(jobs.matches(apewisdom, argv))
 
-    def test_leihe_slots_are_separate_jobs(self):
-        slot_1605, slot_2145 = jobs.get_job("leihe_1605"), jobs.get_job("leihe_2145")
-        argv = ["/home/<user>/projekt/venv/bin/python3", "/home/<user>/projekt/leihe.py", "--slot", "1605"]
+    def test_borrow_slots_are_separate_jobs(self):
+        slot_1605, slot_2145 = jobs.get_job("borrow_1605"), jobs.get_job("borrow_2145")
+        argv = ["/home/<user>/project/venv/bin/python3", "/home/<user>/project/borrow.py", "--slot", "1605"]
         self.assertTrue(jobs.matches(slot_1605, argv))
         self.assertFalse(jobs.matches(slot_2145, argv))
-        self.assertTrue(jobs.matches(slot_2145, ["python3", "leihe.py", "--slot=2145"]))
+        self.assertTrue(jobs.matches(slot_2145, ["python3", "borrow.py", "--slot=2145"]))
 
     def test_running_pids_ignores_the_app_itself(self):
         backup = jobs.get_job("backup")
@@ -122,30 +122,30 @@ class RunnerTest(unittest.TestCase):
         self.addCleanup(lambda: [w.join() for w in self.runner.waiters])
 
     def test_start_runs_the_job_like_cron(self):
-        meta = self.runner.start("leihe_1605")
+        meta = self.runner.start("borrow_1605")
         args, kwargs = self.popen.call_args
-        self.assertEqual(args[0], ["/home/<user>/projekt/venv/bin/python3",
-                                   "/home/<user>/projekt/leihe.py", "--slot", "1605"])
+        self.assertEqual(args[0], ["/home/<user>/project/venv/bin/python3",
+                                   "/home/<user>/project/borrow.py", "--slot", "1605"])
         self.assertEqual(kwargs["cwd"], "/home/<user>")
         self.assertEqual(kwargs["env"], {"PATH": "/usr/bin:/bin"})
         self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
         self.assertTrue(kwargs["start_new_session"])
         self.assertNotIn("shell", kwargs)
-        self.assertEqual(meta["job"], "leihe_1605")
+        self.assertEqual(meta["job"], "borrow_1605")
         self.assertTrue(jobs.RUN_ID_RE.match(meta["id"]))
 
     def test_job_started_by_cron_is_not_started_again(self):
-        self.processes = [(555, ["/home/<user>/projekt/venv/bin/python3",
-                                 "/home/<user>/projekt/ApeWisdom.py"])]
+        self.processes = [(555, ["/home/<user>/project/venv/bin/python3",
+                                 "/home/<user>/project/ApeWisdom.py"])]
         with self.assertRaises(jobs.AlreadyRunning) as ctx:
             self.runner.start("apewisdom")
         self.assertIn("555", str(ctx.exception))
         self.popen.assert_not_called()
 
     def test_other_slot_may_run_meanwhile(self):
-        self.processes = [(556, ["python3", "/home/<user>/projekt/leihe.py", "--slot", "2145"])]
-        self.runner.start("leihe_1605")
+        self.processes = [(556, ["python3", "/home/<user>/project/borrow.py", "--slot", "2145"])]
+        self.runner.start("borrow_1605")
         self.popen.assert_called_once()
 
     def test_unknown_job_never_reaches_popen(self):
@@ -156,22 +156,22 @@ class RunnerTest(unittest.TestCase):
     def test_output_and_outcome_are_read_back(self):
         meta = self.runner.start("backup")
         run_dir = Path(self.tmp.name)
-        (run_dir / f"{meta['id']}.log").write_bytes("Zeile 1\nüber\n".encode())
+        (run_dir / f"{meta['id']}.log").write_bytes("line 1\ncafé\n".encode())
         for waiter in self.runner.waiters:  # it records the exit code
             waiter.join()
         first = self.runner.read(meta["id"], 0)
-        self.assertEqual(first["zustand"], "fertig")
+        self.assertEqual(first["state"], "finished")
         self.assertEqual(first["exitcode"], 0)
-        self.assertEqual(first["ausgabe"], "Zeile 1\nüber\n")
+        self.assertEqual(first["output"], "line 1\ncafé\n")
         rest = self.runner.read(meta["id"], first["offset"])
-        self.assertEqual(rest["ausgabe"], "")
+        self.assertEqual(rest["output"], "")
 
     def test_reads_do_not_split_utf8_characters(self):
         meta = self.runner.start("backup")
-        (Path(self.tmp.name) / f"{meta['id']}.log").write_bytes("aü".encode())
+        (Path(self.tmp.name) / f"{meta['id']}.log").write_bytes("aé".encode())
         part = self.runner.read(meta["id"], 0, limit=2)
-        self.assertEqual((part["ausgabe"], part["offset"]), ("a", 1))
-        self.assertEqual(self.runner.read(meta["id"], 1)["ausgabe"], "ü")
+        self.assertEqual((part["output"], part["offset"]), ("a", 1))
+        self.assertEqual(self.runner.read(meta["id"], 1)["output"], "é")
 
     def test_run_ids_cannot_escape_the_run_directory(self):
         for run_id in ("../../etc/passwd", "x", "20261223-132326-backup-zzzzzz"):
@@ -182,11 +182,11 @@ class RunnerTest(unittest.TestCase):
         meta = {"id": "x", "job": "backup", "pid": 900, "exitcode": None}
 
         def state(meta, processes):
-            return self.runner.with_state(meta, processes)["zustand"]
+            return self.runner.with_state(meta, processes)["state"]
 
-        self.assertEqual(state(meta, [(900, ["/usr/bin/python3", "backup.py"])]), "laeuft")
-        self.assertEqual(state(meta, [(900, ["/usr/bin/vim"])]), "unbekannt")
-        self.assertEqual(state({**meta, "exitcode": 1}, []), "fertig")
+        self.assertEqual(state(meta, [(900, ["/usr/bin/python3", "backup.py"])]), "running")
+        self.assertEqual(state(meta, [(900, ["/usr/bin/vim"])]), "unknown")
+        self.assertEqual(state({**meta, "exitcode": 1}, []), "finished")
 
     def test_run_is_not_unknown_while_its_exit_code_is_being_recorded(self):
         exited = threading.Event()
@@ -199,12 +199,12 @@ class RunnerTest(unittest.TestCase):
 
         self.popen.return_value = SlowProcess()
         meta = self.runner.start("backup")
-        self.assertEqual(self.runner.read(meta["id"])["zustand"], "laeuft")
+        self.assertEqual(self.runner.read(meta["id"])["state"], "running")
         exited.set()
         for waiter in self.runner.waiters:
             waiter.join()
         done = self.runner.read(meta["id"])
-        self.assertEqual((done["zustand"], done["exitcode"]), ("fertig", 0))
+        self.assertEqual((done["state"], done["exitcode"]), ("finished", 0))
 
     def test_stale_metadata_is_reread_once_the_process_is_gone(self):
         meta = self.runner.start("backup")
@@ -212,7 +212,7 @@ class RunnerTest(unittest.TestCase):
             waiter.join()
         stale = {**meta, "exitcode": None}
         settled = self.runner.with_state(stale, [])
-        self.assertEqual((settled["zustand"], settled["exitcode"]), ("fertig", 0))
+        self.assertEqual((settled["state"], settled["exitcode"]), ("finished", 0))
 
     def test_old_runs_are_pruned(self):
         run_dir = Path(self.tmp.name)

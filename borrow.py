@@ -4,24 +4,24 @@ Interactive Brokers publishes its current short-stock list anonymously as
 ``usa.txt`` (fee, rebate and shares available per symbol). It keeps no
 history, so a day that is not archived is lost. This script downloads the
 file (HTTPS, with an FTP fallback), checks that it is complete and stores one
-row per ticker collected today in daten_sammlung, plus the benchmarks SPY and
-IWM, in leihe_snapshot for the given slot:
+row per ticker collected today in apewisdom_daily, plus the benchmarks SPY and
+IWM, in borrow_snapshot for the given slot:
 
-    python3 leihe.py --slot 1605   # 16:05 Berlin, with the mention snapshot
-    python3 leihe.py --slot 2145   # 21:45 Berlin, shortly before the US close
+    python3 borrow.py --slot 1605   # 16:05 Berlin, with the mention snapshot
+    python3 borrow.py --slot 2145   # 21:45 Berlin, shortly before the US close
 
 With no tickers stored for today yet, the run waits up to 30 minutes while
 the day's collector run may still be retrying; if the collection failed, only
-the benchmarks are stored (run status 'uebersprungen').
+the benchmarks are stored (run status 'skipped').
 
-A ticker that is not in the file is stored explicitly with in_datei = 0: at
+A ticker that is not in the file is stored explicitly with in_file = 0: at
 IBKR it is not borrowable or not listed. Rows are written with a plain
 INSERT and never updated or added to: once any row is stored for the day and
 slot, the slot is done, and a later run of it exits with status 0 without
-downloading (run status 'uebersprungen'). Tickers collected by an 18:00
+downloading (run status 'skipped'). Tickers collected by an 18:00
 fallback run are covered by the 21:45 slot.
 
-Every run is logged to sammel_lauf (job leihe_<slot>). Telegram is used only
+Every run is logged to collector_run (job borrow_<slot>). Telegram is used only
 for failures; the exit status is non-zero on failure.
 """
 
@@ -39,7 +39,7 @@ import mysql.connector
 import requests
 from dotenv import load_dotenv
 
-from sammel_common import (
+from collector_common import (
     DB_RETRY_DELAYS,
     DUPLICATE_KEY_ERRNO,
     HTTP_TIMEOUT,
@@ -73,19 +73,20 @@ FTP_TIMEOUT = 60
 DOWNLOAD_RETRY_DELAYS = (30, 60, 120, 240)
 
 # With no tickers for today yet, wait while the day's collector run may still
-# be retrying (it logs to sammel_lauf only when it ends, after at most ~25
+# be retrying (it logs to collector_run only when it ends, after at most ~25
 # minutes): check every 2 minutes, for up to 30 minutes.
 COLLECTOR_WAIT_DELAYS = (120,) * 15
 
 COLUMNS = ("SYM", "CUR", "NAME", "CON", "ISIN", "REBATERATE", "FEERATE", "AVAILABLE", "FIGI")
 CAPPED_PREFIX = ">"
 
-TICKERS_SQL = "SELECT Ticker FROM daten_sammlung WHERE Date = %s ORDER BY Rang, Ticker"
-SLOT_STORED_SQL = "SELECT 1 FROM leihe_snapshot WHERE Date = %s AND slot = %s LIMIT 1"
-COLLECTOR_DONE_SQL = "SELECT 1 FROM sammel_lauf WHERE job = 'apewisdom' AND datum = %s LIMIT 1"
-INSERT_SQL = """INSERT INTO leihe_snapshot
-    (Date, Ticker, slot, datei_stand_et, in_datei, verfuegbar, verfuegbar_mehr,
-     gebuehr_pct, rebate_pct, ibkr_conid, abgerufen_utc)
+TICKERS_SQL = "SELECT Ticker FROM apewisdom_daily WHERE Date = %s ORDER BY `Rank`, Ticker"
+SLOT_STORED_SQL = "SELECT 1 FROM borrow_snapshot WHERE Date = %s AND slot = %s LIMIT 1"
+COLLECTOR_DONE_SQL = ("SELECT 1 FROM collector_run WHERE job = 'apewisdom' AND collection_date = %s "
+                      "LIMIT 1")
+INSERT_SQL = """INSERT INTO borrow_snapshot
+    (Date, Ticker, slot, file_time_et, in_file, available, available_capped,
+     fee_pct, rebate_pct, ibkr_conid, fetched_utc)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 
 
@@ -164,7 +165,7 @@ def parse_conid(value):
 
 
 def parse_file(text):
-    """Parse usa.txt into {'stand': datetime (New York time), 'bof': header,
+    """Parse usa.txt into {'file_time': datetime (New York time), 'bof': header,
     'rows': {ticker: row}} for the USD symbols.
 
     The file starts with '#BOF|YYYY.MM.DD|HH:MM:SS' and ends with '#EOF|n',
@@ -180,7 +181,7 @@ def parse_file(text):
     bof = lines[0].strip()
     try:
         _, day, clock = bof.split("|")[:3]
-        stand = datetime.strptime(f"{day} {clock}", "%Y.%m.%d %H:%M:%S")
+        file_time = datetime.strptime(f"{day} {clock}", "%Y.%m.%d %H:%M:%S")
     except ValueError:
         raise IncompleteFile(f"IBKR file header not understood: {bof[:40]!r}") from None
     try:
@@ -204,26 +205,26 @@ def parse_file(text):
             continue
         available, capped = parse_available(record["AVAILABLE"])
         rows[ticker] = {
-            "verfuegbar": available,
-            "verfuegbar_mehr": capped,
-            "gebuehr_pct": parse_decimal(record["FEERATE"]),
+            "available": available,
+            "available_capped": capped,
+            "fee_pct": parse_decimal(record["FEERATE"]),
             "rebate_pct": parse_decimal(record["REBATERATE"]),
             "ibkr_conid": parse_conid(record["CON"]),
         }
-    return {"stand": stand, "bof": bof, "rows": rows}
+    return {"file_time": file_time, "bof": bof, "rows": rows}
 
 
 def snapshot_rows(tickers, ibkr, day, slot, fetched_utc):
-    """One leihe_snapshot row per ticker, in_datei = 0 when IBKR does not list it."""
+    """One borrow_snapshot row per ticker, in_file = 0 when IBKR does not list it."""
     rows = []
     for ticker in tickers:
         found = ibkr["rows"].get(ticker.upper())
         if found is None:
             values = (0, None, 0, None, None, None)
         else:
-            values = (1, found["verfuegbar"], found["verfuegbar_mehr"], found["gebuehr_pct"],
+            values = (1, found["available"], found["available_capped"], found["fee_pct"],
                       found["rebate_pct"], found["ibkr_conid"])
-        rows.append((day, ticker, slot, ibkr["stand"], *values, fetched_utc))
+        rows.append((day, ticker, slot, ibkr["file_time"], *values, fetched_utc))
     return rows
 
 
@@ -280,7 +281,7 @@ def wait_for_tickers(day, slot, sleep):
 
 
 def write_snapshot(rows, run):
-    """Insert all rows and the run's sammel_lauf entry in one transaction.
+    """Insert all rows and the run's collector_run entry in one transaction.
 
     Returns the number of rows inserted, or None when another run stored one
     of the rows meanwhile (then nothing is written).
@@ -298,7 +299,7 @@ def write_snapshot(rows, run):
                 db.rollback()
                 return None
             count += cursor.rowcount
-        insert_run(cursor, {**run, "zeilen": count})
+        insert_run(cursor, {**run, "rows_written": count})
         db.commit()
         return count
     except BaseException:
@@ -316,8 +317,8 @@ def collect(day, slot, run, sleep):
     """Store the slot's snapshot; returns the log line describing the outcome."""
     collected, stored = wait_for_tickers(day, slot, sleep)
     if stored:
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
-                    "bemerkung": "Slot schon gespeichert"})
+        record_run({**run, "end_utc": utc_now(), "status": "skipped",
+                    "remark": "slot already stored"})
         return f"Slot {slot} for {day} is already stored; nothing to do."
 
     ibkr = retry(download_file, DOWNLOAD_RETRY_DELAYS, is_transient_download_error,
@@ -325,23 +326,23 @@ def collect(day, slot, run, sleep):
     fetched_utc = utc_now()
     rows = snapshot_rows(wanted_tickers(collected), ibkr, day, slot, fetched_utc)
     in_file = sum(row[4] for row in rows)
-    notes = [f"{in_file} von {len(rows)} in Datei"]
+    notes = [f"{in_file} of {len(rows)} in file"]
     status = "ok"
     if not collected:
         # The day's mention collection has not succeeded (yet); it reports that
         # itself. Store the benchmarks so the slot is not empty.
-        status = "uebersprungen"
-        notes.append(f"keine ApeWisdom-Ticker für {day}, nur Benchmarks")
-    run.update(status=status, ende_utc=fetched_utc, quelle_stand=ibkr["bof"],
-               bemerkung="; ".join(notes))
+        status = "skipped"
+        notes.append(f"no ApeWisdom tickers for {day}, benchmarks only")
+    run.update(status=status, end_utc=fetched_utc, source_timestamp=ibkr["bof"],
+               remark="; ".join(notes))
     count = retry(lambda: write_snapshot(rows, run), DB_RETRY_DELAYS,
                   is_transient_db_error, "Database write", sleep)
     if count is None:
-        record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen",
-                    "bemerkung": "Slot von einem anderen Lauf gespeichert"})
+        record_run({**run, "end_utc": utc_now(), "status": "skipped",
+                    "remark": "slot stored by another run"})
         return f"Slot {slot} for {day} was stored by another run meanwhile; nothing written."
     return (f"{count} rows stored for slot {slot} ({in_file} in the IBKR file, "
-            f"file time {ibkr['stand']:%Y-%m-%d %H:%M:%S} New York).")
+            f"file time {ibkr['file_time']:%Y-%m-%d %H:%M:%S} New York).")
 
 
 def main(argv=None, sleep=time.sleep):
@@ -353,19 +354,19 @@ def main(argv=None, sleep=time.sleep):
 
     load_dotenv()
     today = date.today()
-    run = {"job": f"leihe_{args.slot}", "datum": today, "start_utc": utc_now()}
+    run = {"job": f"borrow_{args.slot}", "collection_date": today, "start_utc": utc_now()}
     try:
         log(collect(today, args.slot, run, sleep))
     except Exception as exc:
         traceback.print_exc()
         log("Borrow snapshot failed.")
         send_telegram_msg(
-            f"Leihe-Snapshot {args.slot} fehlgeschlagen: keine Daten gespeichert!\n"
-            f"Grund: {html.escape(short_reason(exc))}",
+            f"Borrow snapshot {args.slot} failed: no data stored!\n"
+            f"Reason: {html.escape(short_reason(exc))}",
             sleep,
         )
-        record_run({**run, "ende_utc": utc_now(), "status": "fehler",
-                    "bemerkung": short_reason(exc)})
+        record_run({**run, "end_utc": utc_now(), "status": "failed",
+                    "remark": short_reason(exc)})
         return 1
     return 0
 
