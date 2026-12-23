@@ -107,10 +107,11 @@ def backfill_short_volume(days, client, sleep, clock):
 
 
 def backfill_short_interest(settlements, today, client, sleep):
-    """Returns (dates stored, rows inserted, dates skipped, dates overdue on the CDN)."""
+    """Returns (dates with new rows, dates downloaded without new rows, rows
+    inserted, dates skipped, dates overdue on the CDN)."""
     everyone = db_call(lambda c: fetch_column(c, ALL_TICKERS_SQL), sleep, "Database read")
     wanted = wanted_tickers(everyone)
-    stored_dates = rows_total = skipped = 0
+    stored_dates = unchanged = rows_total = skipped = 0
     overdue = []
     for settlement in settlements:
         missing = missing_tickers(wanted, db_call(
@@ -131,21 +132,26 @@ def backfill_short_interest(settlements, today, client, sleep):
         count = db_call(lambda c: insert_new(c, SI_INSERT_SQL, rows)[0], sleep,
                         "Database write")
         rows_total += count
-        stored_dates += 1
+        if count:
+            stored_dates += 1
+        else:
+            unchanged += 1
         log(f"Short interest {settlement} (published {published}): {len(rows)} of "
-            f"{len(missing)} missing tickers, {count} new")
-    return stored_dates, rows_total, skipped, overdue
+            f"{len(missing)} missing tickers, {count} new"
+            f"{'' if count else ' (no new rows)'}")
+    return stored_dates, unchanged, rows_total, skipped, overdue
 
 
 def backfill(first, last, today, client, sleep, clock=time.monotonic):
     """Backfill both datasets; returns (status, rows inserted, remark)."""
     sv_days, sv_rows, sv_skipped, sv_missing = backfill_short_volume(
         trading_days(first, last), client, sleep, clock)
-    si_dates, si_rows, si_skipped, si_overdue = backfill_short_interest(
+    si_dates, si_unchanged, si_rows, si_skipped, si_overdue = backfill_short_interest(
         backfill_settlements(first, today), today, client, sleep)
     notes = [f"Short-Volumen {first}..{last}: {sv_days} Tage gespeichert, {sv_skipped} schon "
              f"vorhanden",
-             f"Short Interest: {si_dates} Stichtage gespeichert, {si_skipped} schon vollständig"]
+             f"Short Interest: {si_dates} Stichtage gespeichert, {si_unchanged} ohne neue "
+             f"Zeilen, {si_skipped} schon vollständig"]
     problems = []
     if sv_missing:
         problems.append("Short-Volumen fehlt auf dem CDN: " + ", ".join(map(str, sv_missing[:10])))

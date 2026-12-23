@@ -590,7 +590,18 @@ class BackfillFinraTest(RunTestCase):
         self.assertEqual({r[12] for r in interest}, {1})
         (run,) = self.runs("backfill_finra")
         self.assertEqual((run["status"], run["datum"]), ("ok", D(2025, 11, 18)))
+        self.assertIn("Short Interest: 3 Stichtage gespeichert, 0 ohne neue Zeilen, "
+                      "0 schon vollständig", run["bemerkung"])
         self.post.assert_not_called()
+
+    def test_rerun_without_new_rows_counts_dates_as_unchanged(self):
+        self.assertEqual(self.run_backfill(), 0)
+        self.assertEqual(self.run_backfill(), 0)
+        second = self.runs("backfill_finra")[-1]
+        # SPY is not in the files, so every date is downloaded again
+        self.assertEqual(second["zeilen"], 0)
+        self.assertIn("Short Interest: 0 Stichtage gespeichert, 3 ohne neue Zeilen, "
+                      "0 schon vollständig", second["bemerkung"])
 
     def test_resumes_without_downloading_stored_days_again(self):
         self.http.route("CNMSshvol20251114", lambda u, p: (_ for _ in ()).throw(
