@@ -32,8 +32,9 @@ days after it was due is reported. Rows are written with plain INSERTs and
 never updated; a stored key is skipped. Telegram only for failed or partial
 runs; the exit status is non-zero when the run failed.
 
-    python3 finra.py                     # the last finished US trading day (cron)
-    python3 finra.py --date 2026-12-18   # fetch one missed day by hand
+    python3 finra.py   # the last finished US trading day (cron)
+
+A single missed day is fetched by hand with backfill_finra.py --from D --to D.
 """
 
 import argparse
@@ -57,7 +58,6 @@ from marktquellen import (
     NEW_YORK,
     fetch_column,
     insert_new,
-    parse_day,
     wanted_tickers,
 )
 from sammel_common import (
@@ -111,11 +111,10 @@ SI_LOOKBACK_DAYS = 30
 # be refreshed weekly, on Mondays); a file missing longer than this is reported.
 SI_CDN_GRACE_DAYS = 14
 
-# Markets whose symbols never carry a share-class separator: Nasdaq ('NNM'
-# Global/Global Select, 'SC' Capital Market) and OTC. On the other markets
-# FINRA's short interest file writes a class without separator (BRK.B is
-# 'BRKB'); see match_rows().
-NO_CLASS_SUFFIX_MARKETS = frozenset({"NNM", "SC", "OTC"})
+# Markets on which FINRA's short interest file lists share classes, written
+# without separator (BRK.B is 'BRKB' on NYSE); see match_rows(). Elsewhere a
+# joined symbol is another security (BRKC on ARCA is an ETF).
+CLASS_SUFFIX_MARKETS = frozenset({"NYSE", "AMEX"})
 
 SV_HEADER = ("Date", "Symbol", "ShortVolume", "ShortExemptVolume", "TotalVolume", "Market")
 SI_FIELDS = ("settlementDate", "symbolCode", "marketClassCode", "currentShortPositionQuantity",
@@ -478,9 +477,10 @@ def match_rows(file_rows, wanted, joined_classes=False):
 
     Exact spelling first (BRK.B = BRK/B). With joined_classes (the short
     interest file, which writes a class without separator: BRKB), a dotted
-    ticker not found otherwise takes the joined symbol, unless that is on
-    Nasdaq or OTC (whose symbols carry no class suffix, so ABCB there is
-    another company) or is itself a wanted ticker.
+    ticker not found otherwise takes the joined symbol if that is listed on
+    NYSE or AMEX (the only markets whose symbols carry a joined class; ABCB on
+    Nasdaq or BRKC on ARCA is another security) and is not itself a wanted
+    ticker.
     """
     found, missing = [], []
     for key, ticker in wanted.items():
@@ -489,7 +489,7 @@ def match_rows(file_rows, wanted, joined_classes=False):
             joined = key.replace(".", "")
             candidate = file_rows.get(joined)
             if (candidate is not None and joined not in wanted
-                    and candidate["markt"] not in NO_CLASS_SUFFIX_MARKETS):
+                    and candidate["markt"] in CLASS_SUFFIX_MARKETS):
                 record = candidate
         if record is None:
             missing.append(ticker)
@@ -550,11 +550,10 @@ def insert_batches(cursor, batches):
 # The nightly run
 # --------------------------------------------------------------------------
 
-def due_volume_days(target, stored, catch_up=True):
-    """Trading days up to target not stored yet: with catch_up those of the
-    last SV_LOOKBACK_DAYS, else only target itself."""
-    first = target - timedelta(days=SV_LOOKBACK_DAYS) if catch_up else target
-    return [d for d in trading_days(first, target) if d not in stored]
+def due_volume_days(target, stored):
+    """Trading days of the last SV_LOOKBACK_DAYS up to target not stored yet."""
+    return [d for d in trading_days(target - timedelta(days=SV_LOOKBACK_DAYS), target)
+            if d not in stored]
 
 
 def due_settlements(today, stored):
@@ -573,11 +572,10 @@ def load_inputs(cursor, target, today):
     return stored_days, stored_si
 
 
-def collect_short_volume(days, target, live_day, client, sleep, batches, notes, problems):
+def collect_short_volume(days, target, client, sleep, batches, notes, problems):
     """Fetch the due short-volume days into batches; returns the newest file time.
 
-    A day other than live_day (the newest day of a scheduled run) is fetched
-    afterwards and marked rekonstruiert = 1."""
+    A day before target is caught up afterwards and marked rekonstruiert = 1."""
     stand = None
     for day in days:
         result = client.short_volume(day)
@@ -593,7 +591,7 @@ def collect_short_volume(days, target, live_day, client, sleep, batches, notes, 
                             "Database read")
         wanted = wanted_tickers(collected)
         rows, missing = short_volume_rows(file_rows, wanted, day, utc_now(),
-                                          int(day != live_day))
+                                          int(day != target))
         batches.append((SV_INSERT_SQL, rows))
         note = f"Short-Volumen {day}: {len(rows)} von {len(wanted)} Tickern"
         if not collected:
@@ -627,12 +625,12 @@ def collect_short_interest(settlements, today, client, sleep, batches, notes, pr
         notes.append(f"Short Interest {settlement}: {len(rows)} von {len(wanted)} Tickern")
 
 
-def collect(target, live_day, today, client, sleep, catch_up=True):
+def collect(target, today, client, sleep):
     """Run the job; returns (status, log line, notes) and writes the run entry."""
     run = {"job": JOB, "datum": target, "start_utc": utc_now()}
     stored_days, stored_si = db_call(lambda c: load_inputs(c, target, today), sleep,
                                      "Database read")
-    days = due_volume_days(target, stored_days, catch_up)
+    days = due_volume_days(target, stored_days)
     settlements = due_settlements(today, stored_si)
     if not days and not settlements:
         note = f"Short-Volumen bis {target} und Short Interest schon gespeichert"
@@ -642,8 +640,7 @@ def collect(target, live_day, today, client, sleep, catch_up=True):
     batches, notes, problems = [], [], []
     stand = None
     try:
-        stand = collect_short_volume(days, target, live_day, client, sleep, batches, notes,
-                                     problems)
+        stand = collect_short_volume(days, target, client, sleep, batches, notes, problems)
     except Exception as exc:
         traceback.print_exc()
         problems.append(f"Short-Volumen fehlgeschlagen: {short_reason(exc, 150)}")
@@ -673,19 +670,14 @@ def collect(target, live_day, today, client, sleep, catch_up=True):
 
 
 def main(argv=None, sleep=time.sleep):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--date", type=parse_day,
-                        help="US trading day YYYY-MM-DD (default: the last finished one)")
-    args = parser.parse_args(argv)
+    argparse.ArgumentParser(description=__doc__.splitlines()[0]).parse_args(argv)
 
     load_dotenv()
-    live_day = last_finished_trading_day()
-    target = args.date or live_day
+    target = last_finished_trading_day()
     today = new_york_today()
     start = utc_now()
     try:
-        status, message, notes = collect(target, live_day, today, FinraClient(sleep=sleep),
-                                         sleep, catch_up=args.date is None)
+        status, message, notes = collect(target, today, FinraClient(sleep=sleep), sleep)
     except Exception as exc:
         traceback.print_exc()
         log("FINRA run failed.")

@@ -224,15 +224,20 @@ class ShortInterestParsingTest(unittest.TestCase):
         rows = finra.parse_short_interest(si_file([
             si_record(SETTLEMENT, "BRKB", 16_000_000, market="NYSE"),
             si_record(SETTLEMENT, "ABCB", 5, market="NNM"),      # another company on Nasdaq
+            si_record(SETTLEMENT, "BRKC", 7, market="ARCA"),     # an ETF, not a BRK class
+            si_record(SETTLEMENT, "XYZD", 8, market="BZX"),      # an ETF
+            si_record(SETTLEMENT, "MOGA", 3, market="AMEX"),
             si_record(SETTLEMENT, "LENB", 9, market="NYSE"),
             si_record(SETTLEMENT, "SPY", 1, market="ARCA")]), SETTLEMENT)
-        wanted = finra.wanted_tickers(["BRK.B", "ABC.B", "LEN.B", "LENB"])
+        wanted = finra.wanted_tickers(["BRK.B", "ABC.B", "BRK.C", "XYZ.D", "MOG.A", "LEN.B",
+                                       "LENB"])
         stored, missing = finra.short_interest_rows(rows, wanted, SETTLEMENT, None, "now", 0)
         by_ticker = {r[1]: r for r in stored}
         self.assertEqual(by_ticker["BRK.B"][2], 16_000_000)
+        self.assertEqual(by_ticker["MOG.A"][2], 3)
         self.assertEqual(by_ticker["LENB"][2], 9)
         self.assertNotIn("LEN.B", by_ticker)   # LENB is a wanted ticker of its own
-        self.assertEqual(missing, ["ABC.B", "LEN.B", "IWM"])
+        self.assertEqual(missing, ["ABC.B", "BRK.C", "XYZ.D", "LEN.B", "IWM"])
         self.assertEqual(by_ticker["SPY"][9], D(2026, 12, 9))      # veroeffentlicht
 
 
@@ -485,16 +490,6 @@ class FinraMainTest(RunTestCase):
         self.assertEqual(self.run_main(), 0)
         (run,) = self.runs("finra")
         self.assertEqual((run["status"], run["zeilen"]), ("uebersprungen", 0))
-
-    def test_manual_date_is_marked_reconstructed(self):
-        self.store_lookback_days()
-        del self.db.tables["finra_short_volumen"][(D(2026, 12, 18), "SPY")]
-        self.db.collected[D(2026, 12, 18)] = ["GME"]
-        self.assertEqual(self.run_main("--date", "2026-12-18"), 0)
-        rows = [r for r in self.db.rows("finra_short_volumen") if len(r) > 2]
-        # only the given day, not the days before it or the newest day
-        self.assertEqual({(r[0], r[1], r[7]) for r in rows},
-                         {(D(2026, 12, 18), "GME", 1), (D(2026, 12, 18), "SPY", 1)})
 
     def test_part_failing_stores_the_other_part_and_alerts(self):
         self.store_lookback_days()
