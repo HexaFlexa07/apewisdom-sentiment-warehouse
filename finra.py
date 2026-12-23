@@ -22,9 +22,13 @@ Short interest Consolidated short interest (exchange-listed and OTC) per
                after the settlement date; its CDN file appears a few days
                later. Each run looks for settlement dates published within the
                last SI_LOOKBACK_DAYS days that are not stored yet, and stores
-               them for every ticker ever collected plus SPY and IWM, with the
-               publication date (veroeffentlicht): analyses must not use a
-               value before that day.
+               them for every ticker collected so far plus SPY and IWM, with
+               the publication date (veroeffentlicht): analyses must not use a
+               value before that day. When a wanted ticker has no row for the
+               newest published settlement date (collected for the first time
+               after it was stored, or not in FINRA's file), that one file is
+               downloaded again and the tickers found are added
+               (rekonstruiert = 1): at most one extra download per run.
 
 A weekend, a market holiday or a file not published yet is not an error (run
 status 'uebersprungen' when nothing is stored); a file still missing a few
@@ -58,6 +62,7 @@ from marktquellen import (
     NEW_YORK,
     fetch_column,
     insert_new,
+    ticker_key,
     wanted_tickers,
 )
 from sammel_common import (
@@ -132,6 +137,7 @@ SI_INSERT_SQL = """INSERT INTO finra_short_interest
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 SV_DAYS_STORED_SQL = "SELECT DISTINCT Date FROM finra_short_volumen WHERE Date >= %s"
 SI_STORED_SQL = "SELECT DISTINCT stichtag FROM finra_short_interest WHERE stichtag >= %s"
+SI_TICKERS_SQL = "SELECT Ticker FROM finra_short_interest WHERE stichtag = %s"
 
 SV_DECIMAL = Decimal("0.000001")
 DAYS_TO_COVER_DECIMAL = Decimal("0.01")
@@ -506,9 +512,19 @@ def short_volume_rows(file_rows, wanted, day, fetched_utc, rekonstruiert):
     return rows, missing
 
 
-def short_interest_rows(file_rows, wanted, settlement, stand_utc, fetched_utc, rekonstruiert):
-    """finra_short_interest rows of the wanted tickers, and the tickers missing."""
+def missing_tickers(wanted, stored):
+    """The wanted tickers (ApeWisdom spelling) without a stored row."""
+    have = {ticker_key(t) for t in stored}
+    return {t for k, t in wanted.items() if k not in have}
+
+
+def short_interest_rows(file_rows, wanted, settlement, stand_utc, fetched_utc, rekonstruiert,
+                        only=None):
+    """finra_short_interest rows of the wanted tickers (with only: of those of
+    them in only), and the tickers missing."""
     found, missing = match_rows(file_rows, wanted, joined_classes=True)
+    if only is not None:
+        found = [(ticker, r) for ticker, r in found if ticker in only]
     published = publication_date(settlement)
     rows = [(settlement, ticker, r["short_interest"], r["vorher"], r["avg_volumen"],
              r["days_to_cover"], r["markt"], r["revidiert"], r["split"], published,
@@ -564,12 +580,19 @@ def due_settlements(today, stored):
             if first <= publication_date(s) <= today and s not in stored]
 
 
-def load_inputs(cursor, target, today):
+def newest_published_settlement(today):
+    return max(s for s in settlement_dates(today - timedelta(days=62), today)
+               if publication_date(s) <= today)
+
+
+def load_inputs(cursor, target, today, newest):
     stored_days = set(fetch_column(cursor, SV_DAYS_STORED_SQL,
                                    (target - timedelta(days=SV_LOOKBACK_DAYS),)))
     stored_si = set(fetch_column(cursor, SI_STORED_SQL,
                                  (today - timedelta(days=SI_LOOKBACK_DAYS + 31),)))
-    return stored_days, stored_si
+    wanted = wanted_tickers(fetch_column(cursor, ALL_TICKERS_SQL))
+    stored_newest = fetch_column(cursor, SI_TICKERS_SQL, (newest,))
+    return stored_days, stored_si, wanted, missing_tickers(wanted, stored_newest)
 
 
 def collect_short_volume(days, target, client, sleep, batches, notes, problems):
@@ -604,11 +627,10 @@ def collect_short_volume(days, target, client, sleep, batches, notes, problems):
     return stand
 
 
-def collect_short_interest(settlements, today, client, sleep, batches, notes, problems):
-    if not settlements:
-        return
-    everyone = db_call(lambda c: fetch_column(c, ALL_TICKERS_SQL), sleep, "Database read")
-    wanted = wanted_tickers(everyone)
+def collect_short_interest(settlements, refill, wanted, today, client, batches, notes,
+                           problems):
+    """Fetch the due settlement dates into batches, then refill = (newest
+    settlement date, its missing tickers) if given."""
     for settlement in settlements:
         published = publication_date(settlement)
         result = client.short_interest(settlement)
@@ -623,16 +645,30 @@ def collect_short_interest(settlements, today, client, sleep, batches, notes, pr
         rows, _ = short_interest_rows(file_rows, wanted, settlement, stand, utc_now(), 0)
         batches.append((SI_INSERT_SQL, rows))
         notes.append(f"Short Interest {settlement}: {len(rows)} von {len(wanted)} Tickern")
+    if refill:
+        settlement, missing = refill
+        result = client.short_interest(settlement)
+        if result is None:
+            notes.append(f"Short Interest {settlement} zum Nachladen nicht auf dem CDN")
+            return
+        file_rows, stand = result
+        rows, _ = short_interest_rows(file_rows, wanted, settlement, stand, utc_now(), 1,
+                                      only=missing)
+        batches.append((SI_INSERT_SQL, rows))
+        notes.append(f"Short Interest {settlement} nachgeladen: {len(rows)} von {len(missing)} "
+                     "fehlenden Tickern")
 
 
 def collect(target, today, client, sleep):
     """Run the job; returns (status, log line, notes) and writes the run entry."""
     run = {"job": JOB, "datum": target, "start_utc": utc_now()}
-    stored_days, stored_si = db_call(lambda c: load_inputs(c, target, today), sleep,
-                                     "Database read")
+    newest = newest_published_settlement(today)
+    stored_days, stored_si, wanted, missing = db_call(
+        lambda c: load_inputs(c, target, today, newest), sleep, "Database read")
     days = due_volume_days(target, stored_days)
     settlements = due_settlements(today, stored_si)
-    if not days and not settlements:
+    refill = (newest, missing) if missing and newest not in settlements else None
+    if not days and not settlements and not refill:
         note = f"Short-Volumen bis {target} und Short Interest schon gespeichert"
         record_run({**run, "ende_utc": utc_now(), "status": "uebersprungen", "bemerkung": note})
         return "uebersprungen", f"Nothing to do: {note}.", None
@@ -645,7 +681,8 @@ def collect(target, today, client, sleep):
         traceback.print_exc()
         problems.append(f"Short-Volumen fehlgeschlagen: {short_reason(exc, 150)}")
     try:
-        collect_short_interest(settlements, today, client, sleep, batches, notes, problems)
+        collect_short_interest(settlements, refill, wanted, today, client, batches, notes,
+                               problems)
     except Exception as exc:
         traceback.print_exc()
         problems.append(f"Short Interest fehlgeschlagen: {short_reason(exc, 150)}")

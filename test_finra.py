@@ -301,8 +301,8 @@ class FinraDb(FakeDb):
                                         if r[0] >= p[0])])
         self.handle(backfill_finra.SV_DAY_STORED_SQL, lambda db, p: [
             (1,) for r in db.rows("finra_short_volumen") if r[0] == p[0]][:1])
-        self.handle(backfill_finra.SI_DATE_STORED_SQL, lambda db, p: [
-            (1,) for r in db.rows("finra_short_interest") if r[0] == p[0]][:1])
+        self.handle(finra.SI_TICKERS_SQL, lambda db, p: [
+            (r[1],) for r in db.rows("finra_short_interest") if r[0] == p[0]])
 
 
 class FinraCdn:
@@ -384,6 +384,10 @@ class FinraMainTest(RunTestCase):
         for day in finra.trading_days(D(2026, 12, 1), D(2026, 12, 21)):
             self.db.tables["finra_short_volumen"][(day, "SPY")] = (day, "SPY")
 
+    def store_short_interest(self):
+        for ticker in ("GME", "BRK.B", "AIRE", "KO", "SPY", "IWM"):
+            self.db.tables["finra_short_interest"][(SETTLEMENT, ticker)] = (SETTLEMENT, ticker)
+
     def test_stores_the_day_and_the_new_short_interest(self):
         self.store_lookback_days()
         self.assertEqual(self.run_main(), 0)
@@ -414,6 +418,7 @@ class FinraMainTest(RunTestCase):
 
     def test_second_run_downloads_nothing_and_overwrites_nothing(self):
         self.store_lookback_days()
+        self.cdn.interest[SETTLEMENT] += [si_record(SETTLEMENT, s, 1) for s in ("AIRE", "IWM")]
         self.assertEqual(self.run_main(), 0)
         before = {t: dict(rows) for t, rows in self.db.tables.items()}
         calls = len(self.http.calls)
@@ -421,6 +426,38 @@ class FinraMainTest(RunTestCase):
         self.assertEqual(len(self.http.calls), calls)
         self.assertEqual(self.db.tables, before)
         self.assertEqual([r["status"] for r in self.runs("finra")], ["ok", "uebersprungen"])
+
+    def test_ticker_collected_later_gets_the_newest_short_interest(self):
+        self.store_lookback_days()
+        self.assertEqual(self.run_main(), 0)
+        before = dict(self.db.tables["finra_short_interest"])
+        self.db.collected[TODAY] = ["AAPL"]
+        calls = len(self.http.calls)
+        self.assertEqual(self.run_main(), 0)
+        fetched = [c[0] for c in self.http.calls[calls:]]
+        self.assertEqual(len(fetched), 1)
+        self.assertIn("/biweekly/shrt20261130", fetched[0])
+        interest = self.db.tables["finra_short_interest"]
+        self.assertEqual({k: v for k, v in interest.items() if k in before}, before)
+        self.assertEqual(set(interest) - set(before), {(SETTLEMENT, "AAPL")})
+        aapl = interest[(SETTLEMENT, "AAPL")]
+        self.assertEqual((aapl[2], aapl[9], aapl[12]), (1004, D(2026, 12, 9), 1))
+        run = self.runs("finra")[-1]
+        self.assertEqual((run["status"], run["zeilen"]), ("ok", 1))
+        self.assertIn("Short Interest 2026-11-30 nachgeladen: 1 von 3 fehlenden Tickern",
+                      run["bemerkung"])
+
+    def test_ticker_not_in_finras_file_costs_one_download_and_stores_nothing(self):
+        self.store_lookback_days()
+        self.assertEqual(self.run_main(), 0)
+        before = {t: dict(rows) for t, rows in self.db.tables.items()}
+        calls = len(self.http.calls)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.http.calls), calls + 1)
+        self.assertEqual(self.db.tables, before)
+        run = self.runs("finra")[-1]
+        self.assertEqual(run["status"], "uebersprungen")
+        self.assertIn("nachgeladen: 0 von 2 fehlenden Tickern", run["bemerkung"])
 
     def test_stored_key_is_skipped_not_overwritten(self):
         self.store_lookback_days()
@@ -431,6 +468,7 @@ class FinraMainTest(RunTestCase):
 
     def test_weekend_run_is_skipped_without_download(self):
         self.store_lookback_days()
+        self.store_short_interest()
         self.assertEqual(self.run_main(), 0)
         calls = len(self.http.calls)
         # Sunday 02:20 Berlin: Saturday in New York, the last trading day is Friday
@@ -444,7 +482,7 @@ class FinraMainTest(RunTestCase):
     def test_day_not_yet_published_is_skipped_not_an_error(self):
         self.store_lookback_days()
         del self.cdn.volume[DAY]
-        self.db.tables["finra_short_interest"][(SETTLEMENT, "X")] = (SETTLEMENT, "X")
+        self.store_short_interest()
         self.assertEqual(self.run_main(), 0)
         (run,) = self.runs("finra")
         self.assertEqual(run["status"], "uebersprungen")
@@ -486,7 +524,7 @@ class FinraMainTest(RunTestCase):
     def test_empty_file_stores_nothing(self):
         self.store_lookback_days()
         self.cdn.volume[DAY] = []
-        self.db.tables["finra_short_interest"][(SETTLEMENT, "X")] = (SETTLEMENT, "X")
+        self.store_short_interest()
         self.assertEqual(self.run_main(), 0)
         (run,) = self.runs("finra")
         self.assertEqual((run["status"], run["zeilen"]), ("uebersprungen", 0))
@@ -568,6 +606,25 @@ class BackfillFinraTest(RunTestCase):
         fetched = [c[0] for c in self.http.calls[calls:]]
         self.assertFalse(any("20251111" in url or "20251113" in url for url in fetched))
         self.assertEqual(len({r[0] for r in self.db.rows("finra_short_volumen")}), 6)
+
+    def test_rerun_adds_tickers_collected_later_and_skips_complete_dates(self):
+        for settlement, records in self.cdn.interest.items():
+            records += [si_record(settlement, s, 20) for s in ("SPY", "XYZ")]
+        self.assertEqual(self.run_backfill(), 0)
+        calls = len(self.http.calls)
+        self.assertEqual(self.run_backfill(), 0)
+        self.assertEqual(len(self.http.calls), calls)        # nothing missing, no download
+        before = dict(self.db.tables["finra_short_interest"])
+        self.db.collected[D(2025, 11, 18)] = ["XYZ"]
+        self.assertEqual(self.run_backfill(), 0)
+        fetched = [c[0] for c in self.http.calls[calls:]]
+        self.assertEqual(len(fetched), 3)
+        self.assertTrue(all("/biweekly/shrt" in url for url in fetched))
+        interest = self.db.tables["finra_short_interest"]
+        self.assertEqual({k: v for k, v in interest.items() if k in before}, before)
+        self.assertEqual(set(interest) - set(before),
+                         {(s, "XYZ") for s in (D(2025, 10, 15), D(2025, 10, 31),
+                                               D(2025, 11, 14))})
 
     def test_live_rows_are_kept(self):
         live = (D(2025, 11, 12), "GME", Decimal("1"), Decimal("0"), Decimal("2"), "Q", "live", 0)

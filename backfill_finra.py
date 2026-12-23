@@ -8,16 +8,19 @@ daten_sammlung for that day plus SPY and IWM, into finra_short_volumen.
 
 Short interest: every settlement date published from --from to today, plus
 the last one published before --from (the value current on that day), for
-every ticker ever collected plus SPY and IWM, into finra_short_interest with
+every ticker collected so far plus SPY and IWM, into finra_short_interest with
 its publication date.
 
 All rows are marked rekonstruiert = 1. FINRA's files reach back years, so
 there is no deadline. With a pause before every request (polite pacing) the
 ~280 trading days take about 15 minutes.
 
-Idempotent and resumable: a day or settlement date that already has rows is
-skipped without a download, and a stored key is never written again (rows
-of the nightly job stay as they are). Interrupt it (Ctrl-C) and start it
+Idempotent and resumable: a short-volume day that already has rows, and a
+settlement date that has a row for every wanted ticker, is skipped without a
+download; a settlement date with wanted tickers missing (collected after it
+was stored, or not in FINRA's file) is downloaded again for those tickers
+only. A stored key is never written again (rows of the nightly job stay as
+they are). Interrupt it (Ctrl-C) and start it
 again at any time.
 
     python3 backfill_finra.py
@@ -36,10 +39,12 @@ from dotenv import load_dotenv
 from finra import (
     SI_CDN_GRACE_DAYS,
     SI_INSERT_SQL,
+    SI_TICKERS_SQL,
     SV_INSERT_SQL,
     FinraClient,
     db_call,
     last_finished_trading_day,
+    missing_tickers,
     new_york_today,
     publication_date,
     settlement_dates,
@@ -55,7 +60,6 @@ JOB = "backfill_finra"
 FIRST_DAY = "2025-11-11"
 
 SV_DAY_STORED_SQL = "SELECT 1 FROM finra_short_volumen WHERE Date = %s LIMIT 1"
-SI_DATE_STORED_SQL = "SELECT 1 FROM finra_short_interest WHERE stichtag = %s LIMIT 1"
 
 
 def stored(cursor, sql, day):
@@ -109,7 +113,9 @@ def backfill_short_interest(settlements, today, client, sleep):
     stored_dates = rows_total = skipped = 0
     overdue = []
     for settlement in settlements:
-        if db_call(lambda c: stored(c, SI_DATE_STORED_SQL, settlement), sleep, "Database read"):
+        missing = missing_tickers(wanted, db_call(
+            lambda c: fetch_column(c, SI_TICKERS_SQL, (settlement,)), sleep, "Database read"))
+        if not missing:
             skipped += 1
             continue
         result = client.short_interest(settlement)
@@ -120,13 +126,14 @@ def backfill_short_interest(settlements, today, client, sleep):
             log(f"Short interest {settlement} (published {published}) not on FINRA's CDN")
             continue
         file_rows, stand = result
-        rows, _ = short_interest_rows(file_rows, wanted, settlement, stand, utc_now(), 1)
+        rows, _ = short_interest_rows(file_rows, wanted, settlement, stand, utc_now(), 1,
+                                      only=missing)
         count = db_call(lambda c: insert_new(c, SI_INSERT_SQL, rows)[0], sleep,
                         "Database write")
         rows_total += count
         stored_dates += 1
         log(f"Short interest {settlement} (published {published}): {len(rows)} of "
-            f"{len(wanted)} tickers, {count} new")
+            f"{len(missing)} missing tickers, {count} new")
     return stored_dates, rows_total, skipped, overdue
 
 
@@ -138,7 +145,7 @@ def backfill(first, last, today, client, sleep, clock=time.monotonic):
         backfill_settlements(first, today), today, client, sleep)
     notes = [f"Short-Volumen {first}..{last}: {sv_days} Tage gespeichert, {sv_skipped} schon "
              f"vorhanden",
-             f"Short Interest: {si_dates} Stichtage gespeichert, {si_skipped} schon vorhanden"]
+             f"Short Interest: {si_dates} Stichtage gespeichert, {si_skipped} schon vollständig"]
     problems = []
     if sv_missing:
         problems.append("Short-Volumen fehlt auf dem CDN: " + ", ".join(map(str, sv_missing[:10])))

@@ -235,8 +235,11 @@ CREATE TABLE IF NOT EXISTS `finra_short_volumen` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- Consolidated short interest (exchange-listed and OTC) per settlement date
--- (`stichtag`, twice a month) for every ticker ever collected (plus SPY and
--- IWM), as FINRA delivers it. Point-in-time: a value is public only from
+-- (`stichtag`, twice a month) for the tickers collected up to the time the
+-- file was fetched (plus SPY and IWM); a ticker collected for the first time
+-- later is added for the newest published stichtag by the nightly run and for
+-- older ones by a rerun of backfill_finra.py (rekonstruiert = 1). As FINRA
+-- delivers it. Point-in-time: a value is public only from
 -- `veroeffentlicht` on.
 --   short_interest / short_interest_vorher: open short position in shares at
 --                    this and at the previous settlement date
