@@ -139,8 +139,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var cockpit: URL?
     var connecting = false
     private var _switchedOn = false
-    /// True once this app has asked Tailscale to come up: only then is it
-    /// switched off again on quit.
+    /// True once this app has started the Tailscale app or asked Tailscale to
+    /// come up: only then is it switched off again on quit.
     var switchedOn: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _switchedOn }
         set { lock.lock(); _switchedOn = newValue; lock.unlock() }
@@ -195,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             if ts.backendState() == nil {
                 // The CLI needs the Tailscale app (its network extension) running.
                 log("Tailscale does not answer; opening \(tailscaleAppPath)")
+                switchedOn = true
                 DispatchQueue.main.sync {
                     let conf = NSWorkspace.OpenConfiguration()
                     conf.activates = false

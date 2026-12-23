@@ -37,9 +37,7 @@ import cockpit_status as status
 PROJECT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PROJECT_DIR / "cockpit_static"
 
-CONFIG_KEYS = ("RO_DB_USER", "RO_DB_PASSWORD", "RO_DB_HOST", "RO_DB_PORT", "BACKUP_DIR",
-               "COCKPIT_PROJECT_DIR", "COCKPIT_VENV_PYTHON", "COCKPIT_SYSTEM_PYTHON",
-               "COCKPIT_RUN_DIR")
+CONFIG_KEYS = ("RO_DB_USER", "RO_DB_PASSWORD", "RO_DB_HOST", "RO_DB_PORT", "BACKUP_DIR")
 
 TICKER_ROWS = 30
 # One section per table on the ticker page: (key, title, table, date column, columns).
@@ -85,7 +83,7 @@ def load_config(env_file=PROJECT_DIR / ".env", environ=None):
 
 
 CONFIG = load_config()
-RUNNER = jobs.Runner(jobs.Paths.from_config(CONFIG))
+RUNNER = jobs.Runner(jobs.Paths.default())
 
 app = FastAPI(title="Pi-Cockpit", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

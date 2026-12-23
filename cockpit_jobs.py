@@ -116,13 +116,12 @@ class Paths:
     work_dir: Path
 
     @classmethod
-    def from_config(cls, config):
-        project = Path(config.get("COCKPIT_PROJECT_DIR") or PROJECT_DIR)
+    def default(cls):
         return cls(
-            project_dir=project,
-            venv_python=Path(config.get("COCKPIT_VENV_PYTHON") or project / "venv/bin/python3"),
-            system_python=Path(config.get("COCKPIT_SYSTEM_PYTHON") or "/usr/bin/python3"),
-            run_dir=Path(config.get("COCKPIT_RUN_DIR") or project / "cockpit_laeufe"),
+            project_dir=PROJECT_DIR,
+            venv_python=PROJECT_DIR / "venv/bin/python3",
+            system_python=Path("/usr/bin/python3"),
+            run_dir=PROJECT_DIR / "cockpit_laeufe",
             work_dir=Path.home(),
         )
 
@@ -361,5 +360,5 @@ def job_overview(processes=None):
 
 if __name__ == "__main__":  # pragma: no cover - manual check
     for job in JOBS:
-        print(job.id, command(job, Paths.from_config({})), running_pids(job))
+        print(job.id, command(job, Paths.default()), running_pids(job))
     sys.exit(0)
