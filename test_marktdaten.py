@@ -32,6 +32,8 @@ PRIMARY_KEYS = {
     "edgar_aktien": (0, 1, 2, 3),
     "ticker_cik": (0, 2),
     "mcap_rekonstruiert": (0, 1, 2),
+    "finra_short_volumen": (0, 1),
+    "finra_short_interest": (0, 1),
 }
 
 

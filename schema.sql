@@ -28,10 +28,12 @@ CREATE TABLE IF NOT EXISTS `daten_sammlung` (
 -- UTC. Written with a single INSERT at the end of the run (no UPDATE needed).
 --   job:     'apewisdom' (ApeWisdom.py), 'leihe_1605' / 'leihe_2145' (leihe.py),
 --            'kurse' / 'edgar' (marktdaten.py), 'aktien' (aktien.py),
---            'backfill_kurse' / 'backfill_mcap' (the one-time backfills)
+--            'finra' (finra.py), 'backfill_kurse' / 'backfill_mcap' /
+--            'backfill_finra' (the one-time backfills)
 --   datum:   the collection day (Berlin), as in daten_sammlung.Date; for
---            'kurse' and 'aktien' the US trading/fetch day, for 'edgar' the
---            EDGAR index day, for the backfills the last day of the range
+--            'kurse', 'aktien' and 'finra' the US trading/fetch day, for
+--            'edgar' the EDGAR index day, for the backfills the last day of
+--            the range
 --   status:  ok, teilweise (stored, but API pages are missing or invalid
 --            results were dropped), fehler (nothing stored), uebersprungen
 --            (already stored, nothing to do)
@@ -200,4 +202,67 @@ CREATE TABLE IF NOT EXISTS `mcap_rekonstruiert` (
   `market_cap` decimal(22,2) DEFAULT NULL,
   `erzeugt_utc` datetime NOT NULL,
   PRIMARY KEY (`Date`,`Ticker`,`methode`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- ---------------------------------------------------------------------------
+-- FINRA short data (finra.py nightly, backfill_finra.py once). Free, without
+-- an account, for own non-commercial use under FINRA's terms. Trading and
+-- position data, NOT borrow data: neither says what borrowing costs or how
+-- many shares are available (that is leihe_snapshot). Ticker in the ApeWisdom
+-- spelling (BRK.B). Rows are never updated; rekonstruiert = 1 marks rows
+-- fetched afterwards (backfill, or a catch-up of a missed day).
+-- ---------------------------------------------------------------------------
+
+-- Reg SHO daily short sale volume, one row per US trading day and ticker
+-- collected that day in daten_sammlung (plus SPY and IWM), from FINRA's CNMS
+-- (exchange-listed) and FORF (OTC) files. Only trades reported to FINRA's
+-- facilities (off-exchange trading), not the whole market volume.
+--   short_volumen:        shares sold short in those trades (FINRA reports
+--                         fractional shares)
+--   short_exempt_volumen: part of short_volumen marked short exempt
+--   gesamt_volumen:       all shares traded in those trades
+--   markt:                the reporting facilities, e.g. 'B,Q,N' (CNMS) or 'O' (OTC)
+CREATE TABLE IF NOT EXISTS `finra_short_volumen` (
+  `Date` date NOT NULL,
+  `Ticker` varchar(10) NOT NULL,
+  `short_volumen` decimal(20,6) NOT NULL,
+  `short_exempt_volumen` decimal(20,6) NOT NULL,
+  `gesamt_volumen` decimal(20,6) NOT NULL,
+  `markt` varchar(20) DEFAULT NULL,
+  `abgerufen_utc` datetime NOT NULL,
+  `rekonstruiert` tinyint(1) NOT NULL DEFAULT 0,
+  PRIMARY KEY (`Date`,`Ticker`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- Consolidated short interest (exchange-listed and OTC) per settlement date
+-- (`stichtag`, twice a month) for the tickers collected up to the time the
+-- file was fetched (plus SPY and IWM); a ticker collected for the first time
+-- later is added for the newest published stichtag by the nightly run and for
+-- older ones by a rerun of backfill_finra.py (rekonstruiert = 1). As FINRA
+-- delivers it. Point-in-time: a value is public only from
+-- `veroeffentlicht` on.
+--   short_interest / short_interest_vorher: open short position in shares at
+--                    this and at the previous settlement date
+--   avg_tagesvolumen: FINRA's average daily volume; days_to_cover: FINRA's
+--                    short_interest / avg_tagesvolumen (999.99 = no volume)
+--   markt:           FINRA's market class (NYSE, NNM, SC, ARCA, BZX, AMEX, OTC, ...)
+--   revidiert:       1 = the previous cycle's position was revised (flag R)
+--   split:           1 = a split took place in this cycle (flag S)
+--   veroeffentlicht: FINRA's publication date (7 trading days after stichtag)
+--   datei_stand_utc: the CDN file's Last-Modified time (available by then at the latest)
+CREATE TABLE IF NOT EXISTS `finra_short_interest` (
+  `stichtag` date NOT NULL,
+  `Ticker` varchar(10) NOT NULL,
+  `short_interest` bigint NOT NULL,
+  `short_interest_vorher` bigint DEFAULT NULL,
+  `avg_tagesvolumen` bigint DEFAULT NULL,
+  `days_to_cover` decimal(10,2) DEFAULT NULL,
+  `markt` varchar(10) DEFAULT NULL,
+  `revidiert` tinyint(1) NOT NULL DEFAULT 0,
+  `split` tinyint(1) NOT NULL DEFAULT 0,
+  `veroeffentlicht` date NOT NULL,
+  `datei_stand_utc` datetime DEFAULT NULL,
+  `abgerufen_utc` datetime NOT NULL,
+  `rekonstruiert` tinyint(1) NOT NULL DEFAULT 0,
+  PRIMARY KEY (`stichtag`,`Ticker`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

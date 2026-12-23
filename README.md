@@ -18,17 +18,20 @@ To be able to analyze these market dynamics over the long term, this project imp
 - "leihe.py": The daily borrow snapshot: availability and borrow fee from Interactive Brokers for the tickers collected that day (see [Borrow Snapshot](#borrow-snapshot)).
 - "marktdaten.py": The nightly market data job: unadjusted day prices, splits and dividends from Massive, and share counts from SEC EDGAR filings for the collected tickers (see [Market Data](#market-data)).
 - "aktien.py": The nightly share count / market cap snapshot from Massive, in a rotation (see [Share Count Rotation](#share-count-rotation)).
+- "finra.py": The nightly FINRA short data job: daily short volume and twice-monthly short interest for the collected tickers (see [FINRA Short Data](#finra-short-data)).
 - "backfill_kurse.py" and "backfill_mcap.py": One-time, manual backfills of past prices and of a reconstructed past market cap (see [Backfills](#backfills-run-once-by-hand)).
+- "backfill_finra.py": One-time, manual backfill of the FINRA short data since 2025-11-11 (see [FINRA Short Data](#finra-short-data)).
 - "marktquellen.py": The Massive and SEC EDGAR clients shared by the market data scripts (one pacing rule for all Massive calls).
 - "sammel_common.py": Helpers shared by all collectors (retry with backoff, logging, database connection, Telegram message, run log).
 - "test_apewisdom.py": Unit tests for the collector's paging, retry, notification and insert logic (network and database are mocked).
 - "test_leihe.py": Unit tests for the borrow snapshot's file parsing, download fallback and insert logic (network and database are mocked).
 - "test_marktdaten.py", "test_aktien.py", "test_backfill.py": Unit tests for the market data jobs and backfills: trading-day mapping, ticker spelling, Massive pacing and paging, never-overwrite inserts, the rotation rules and the market cap reconstruction (network and database are mocked).
+- "test_finra.py": Unit tests for the FINRA job and its backfill: trading calendar, settlement and publication dates, file parsing and symbol spelling, skipped and empty days, never-overwrite inserts and resuming (network and database are mocked).
 - "api.py": A custom FastAPI backend providing endpoints to fetch the historical data of a ticker for a date range.
 - "start_api.sh": A helper script that starts the FastAPI backend (adjust the project path inside it to your setup).
 - "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
 - "test_backup.py": Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
-- "schema.sql": The database blueprint containing the relational table structure (tables `daten_sammlung`, `sammel_lauf`, `leihe_snapshot` and the market data tables, see [Database Tables](#database-tables)).
+- "schema.sql": The database blueprint containing the relational table structure (tables `daten_sammlung`, `sammel_lauf`, `leihe_snapshot`, the market data tables and the FINRA tables, see [Database Tables](#database-tables)).
 - "Grafana_Dashboard.json": The blueprint for the Grafana visualization layer.
 - "requirements.txt": A list of all Python dependencies required to run the project.
 
@@ -58,18 +61,18 @@ CREATE DATABASE apewisdom_database;
 ```bash
 mysql -u your_username -p apewisdom_database < schema.sql
 ```
-The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables that are missing (`sammel_lauf`, `leihe_snapshot`, and for the market data `kurs_taeglich`, `kapitalmassnahme`, `aktien_snapshot`, `edgar_aktien`, `ticker_cik` and `mcap_rekonstruiert`).
+The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables that are missing (`sammel_lauf`, `leihe_snapshot`, for the market data `kurs_taeglich`, `kapitalmassnahme`, `aktien_snapshot`, `edgar_aktien`, `ticker_cik` and `mcap_rekonstruiert`, and for the FINRA short data `finra_short_volumen` and `finra_short_interest`).
 
-Recommended: instead of `root`, use a dedicated database user with only the privileges the scripts need (all collectors, the market data jobs and the backfills need only `SELECT` and `INSERT` on all tables, never `UPDATE` or `DELETE`; the FastAPI backend and Grafana only `SELECT`), for example:
+Recommended: instead of `root`, use a dedicated database user with only the privileges the scripts need (all collectors, the market data jobs, the FINRA job and the backfills need only `SELECT` and `INSERT` on all tables, never `UPDATE` or `DELETE`; the FastAPI backend and Grafana only `SELECT`), for example:
 ```sql
 CREATE USER 'apewisdom'@'localhost' IDENTIFIED BY 'your_password';
--- covers every table, including the market data tables added later
+-- covers every table, including the market data and FINRA tables added later
 GRANT SELECT, INSERT ON apewisdom_database.* TO 'apewisdom'@'localhost';
 ```
 
 ### Database Tables
 - `daten_sammlung`: one row per ticker per day (primary key `Date`, `Ticker`) with rank, name, mentions, upvotes, and rank and mentions 24 hours earlier. Until the all-pages collector was introduced only the top 100 were stored; since then every ticker of the all-stocks list is. The historic top-100 view of any day is `WHERE Rang <= 100`. The first `apewisdom` entry in `sammel_lauf` marks the first day with all pages.
-- `sammel_lauf`: one row per run of a collector job (`apewisdom`, `leihe_1605`, `leihe_2145`, `kurse`, `edgar`, `aktien`, `backfill_kurse`, `backfill_mcap`), including failed and skipped runs: collection day (for `kurse` and `aktien` the US day, for `edgar` the EDGAR index day), UTC start and end, status (`ok`, `teilweise`, `fehler`, `uebersprungen`), the API's `count` and `pages`, pages fetched (`seiten_ok`), rows written (`zeilen`), the source's own timestamp (`quelle_stand`, e.g. the IBKR file header) and a remark.
+- `sammel_lauf`: one row per run of a collector job (`apewisdom`, `leihe_1605`, `leihe_2145`, `kurse`, `edgar`, `aktien`, `finra`, `backfill_kurse`, `backfill_mcap`, `backfill_finra`), including failed and skipped runs: collection day (for `kurse`, `aktien` and `finra` the US day, for `edgar` the EDGAR index day), UTC start and end, status (`ok`, `teilweise`, `fehler`, `uebersprungen`), the API's `count` and `pages`, pages fetched (`seiten_ok`), rows written (`zeilen`), the source's own timestamp (`quelle_stand`, e.g. the IBKR file header) and a remark.
 - `leihe_snapshot`: one row per ticker, day and slot (primary key `Date`, `Ticker`, `slot`) from the Interactive Brokers short-stock file: file time in New York time (`datei_stand_et`), whether IBKR lists the ticker (`in_datei`; 0 means not borrowable or not listed there), shares available (`verfuegbar`; IBKR caps the figure at `>10000000`, stored as 10000000 with `verfuegbar_mehr` = 1), borrow fee and rebate in % p.a. (`gebuehr_pct`, `rebate_pct`; `NA` is stored as NULL), the IBKR contract id and the UTC download time.
 - `kurs_taeglich`: unadjusted day prices (open, high, low, close, volume, VWAP, number of trades) per US trading day and ticker (primary key `Date`, `Ticker`, `quelle`), for the tickers collected that day plus SPY and IWM, in the ApeWisdom spelling (`BRK.B`). `quelle` is `massive` for the nightly job and `massive_backfill` for the backfill; `rekonstruiert` is 1 for rows fetched after the evening of the trading day (backfill, or a manual catch-up run). A backfilled row never replaces a live one: both can exist for the same day.
 - `kapitalmassnahme`: splits (`split_von` old shares become `split_zu` new ones, on the execution date `stichtag`) and cash dividends (`betrag` per share in `waehrung`, on the ex-date) of every ticker ever collected, with the same `quelle` / `rekonstruiert` marks. Several dividends of a ticker on the same ex-date in one currency are summed.
@@ -77,6 +80,8 @@ GRANT SELECT, INSERT ON apewisdom_database.* TO 'apewisdom'@'localhost';
 - `edgar_aktien`: share counts from SEC EDGAR XBRL filings (cover-page `dei:EntityCommonStockSharesOutstanding`, and the balance-sheet `us-gaap:CommonStockSharesOutstanding`) per CIK, filing (`accn`), concept and as-of date (`stichtag`), with the filing date `eingereicht`: strictly point-in-time, a value is known from the day after it was filed.
 - `ticker_cik`: ticker to SEC CIK, from SEC's company ticker list, for the collected tickers; a new row (from `gueltig_ab`) is added when a ticker first appears or its CIK changes.
 - `mcap_rekonstruiert`: the market cap of past days **computed** by `backfill_mcap.py`, not observed: point-in-time share count times unadjusted close, with the method (`methode`), the share source (`aktien_quelle`), the day the count became public (`aktien_bekannt_ab`) and whether its split basis was corrected (`split_korrigiert`). Only the backfill writes it, and it is never mixed with the live tables.
+- `finra_short_volumen`: FINRA Reg SHO daily short sale volume per US trading day and ticker (primary key `Date`, `Ticker`), for the tickers collected that day plus SPY and IWM, in the ApeWisdom spelling: shares sold short (`short_volumen`), the part marked short exempt (`short_exempt_volumen`) and all shares traded (`gesamt_volumen`), each only in the trades reported to FINRA's facilities (off-exchange trades, see [FINRA Short Data](#finra-short-data)), and the reporting facilities (`markt`, `O` for OTC stocks). `rekonstruiert` is 1 for rows fetched afterwards (backfill, or a missed day caught up).
+- `finra_short_interest`: FINRA consolidated short interest (exchange-listed and OTC) per settlement date and ticker (primary key `stichtag`, `Ticker`), for the tickers collected up to the time the file was fetched plus SPY and IWM (a ticker collected for the first time later is added for the newest published settlement date by the nightly run and for every older one by a rerun of the backfill), as FINRA delivers it: open short position in shares (`short_interest`) and at the previous settlement date (`short_interest_vorher`), FINRA's average daily volume (`avg_tagesvolumen`) and days to cover (`days_to_cover`; 999.99 when there was no volume), the market (`markt`), whether the previous cycle was revised (`revidiert`) or a split took place (`split`), **the publication date `veroeffentlicht`: a value must not be used before that day**, the CDN file time (`datei_stand_utc`) and `rekonstruiert` (1 = backfill, or a ticker added afterwards).
 
 ### 2. Environment Variables:
 Create a .env file in the project based on the following example to store your local passwords, token and ID:
@@ -117,8 +122,9 @@ Add the borrow snapshot (see [Borrow Snapshot](#borrow-snapshot)) at 16:05, righ
 45 21 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/leihe.py --slot 2145 >> /<your_project_path>/cron.log 2>&1
 ```
 
-Add the market data jobs (see [Market Data](#market-data)) at 02:30 and 02:40 Berlin time, after Massive publishes the US day (20:15 New York time) and around the 03:00 backup:
+Add the market data jobs (see [Market Data](#market-data)) at 02:30 and 02:40 Berlin time, after Massive publishes the US day (20:15 New York time) and around the 03:00 backup, and the FINRA short data job (see [FINRA Short Data](#finra-short-data)) before them at 02:20:
 ```text
+20 2 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/finra.py >> /<your_project_path>/cron.log 2>&1
 30 2 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/marktdaten.py >> /<your_project_path>/cron.log 2>&1
 40 2 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/aktien.py >> /<your_project_path>/cron.log 2>&1
 ```
@@ -192,6 +198,35 @@ python3 backfill_mcap.py             # reconstructed market cap for every stored
   - foreign filers: a company with any share count from a 20-F or 40-F (or an amendment) is skipped, because the basis of its count is unknown (for ADRs EDGAR counts ordinary shares, not the traded ADS). The rule is part of method `runde2_edgar_v1` and depends only on the EDGAR facts, so the result does not depend on when the script runs or on other tables. Skipped tickers are listed in the output and the run log.
 
   Massive's Ticker Overview is not used for the past: asked for a past date it places SEC values by their period end instead of their filing date (look-ahead).
+
+## FINRA Short Data
+"finra.py" adds two free FINRA datasets for the collected tickers. Both come from FINRA's public CDN (`cdn.finra.org`, no account, no key), are free for your own non-commercial use under [FINRA's terms of use](https://www.finra.org/terms-of-use) and reach back years, so the whole period since 2025-11-11 can be filled in afterwards (unlike the IBKR borrow file, which keeps no history). Requests carry the project's generic User-Agent and are paced (1 second before each).
+
+**What the data means, and what it does not mean.** Neither dataset is borrow data: they say nothing about the borrow fee or how many shares can be borrowed (that is `leihe_snapshot`, only from 2026-12-22 on). They show how heavily a stock is shorted, as context for the borrow question:
+- **Short volume** (`finra_short_volumen`, daily): of the trades reported to FINRA's trade reporting facilities that day (off-exchange trading: wholesalers, dark pools; for OTC stocks the OTC Reporting Facility), how many shares were sold short. It is trading volume, not a position: much of it comes from market makers selling short to fill customer buy orders and covering within the day. `gesamt_volumen` is only the volume reported to FINRA, not the stock's whole market volume (trades on the exchanges themselves are missing), so the ratio `short_volumen / gesamt_volumen` is a share of off-exchange volume; across all stocks its median is around 45% (one sample day), so a high ratio alone does not mean anyone bets against the stock. Use it for changes over time and comparisons, not as "x% of all trading was short".
+- **Short interest** (`finra_short_interest`, twice a month): the open short positions brokers report to FINRA at the settlement date (the 15th and the month end, or the trading day before), for exchange-listed and OTC stocks. FINRA publishes it 7 trading days after the settlement date (`veroeffentlicht`; the rule gives every date of FINRA's published schedules for 2025 to 2027), so it is 1-2 weeks old when it becomes public. **Use a value only from `veroeffentlicht` on**, and to be safe from the following trading day, like the EDGAR share counts. FINRA's CDN file usually appears some days after the publication date (`datei_stand_utc` is its time).
+
+### Nightly run: finra.py (02:20)
+The trading day is taken from New York time: at 02:20 Berlin it is 20:20 (in the weeks of the daylight-saving offset 21:20) in New York, after FINRA's daily files are out (about 17:15 New York time), so the run gets the US trading day just ended; on a weekend or a market holiday (NYSE calendar) it is the trading day before, which is stored already.
+1. Short volume: FINRA's two daily files of that day, `CNMSshvol<YYYYMMDD>.txt` (exchange-listed stocks) and `FORFshvol<YYYYMMDD>.txt` (OTC stocks), are checked (header line, and a last line with the number of data lines) and filtered to the tickers stored in `daten_sammlung` for the same day plus SPY and IWM. FINRA writes share classes as `BRK/B`; they are stored in the ApeWisdom spelling `BRK.B`. Trading days of the last 10 days that are not stored yet (a missed night, or a file that was late) are caught up and marked `rekonstruiert` = 1. A collected ticker without off-exchange trades that day has no row.
+2. Short interest: every settlement date published in the last 30 days that is not stored yet is fetched from `shrt<YYYYMMDD>.csv` and stored for every ticker collected so far plus SPY and IWM. If a wanted ticker has no row for the newest published settlement date (it was collected for the first time after that file was stored, or FINRA's file does not list it), that one file is downloaded again and the tickers now found are added with `rekonstruiert` = 1; this is at most one extra download per night and is noted in the run remark (since some collected tickers are never in FINRA's file, it usually happens every night). The file writes share classes without separator (`BRKB`); a dotted ticker (`BRK.B`) is matched to that symbol only on NYSE or AMEX, the markets where the file lists share classes (elsewhere a joined symbol is another security, e.g. `BRKC` on ARCA is an ETF).
+
+The run writes one `sammel_lauf` row (job `finra`, `datum` = the trading day) and is `uebersprungen` when there is nothing new: a weekend or holiday, everything stored already, or a file not published yet (that is tried again by the next run). Rows are written with plain `INSERT`s and never updated. Telegram is used only when something failed or is overdue (a daily file still missing 3 trading days later, a short interest file still missing on the CDN 14 days after its publication date): status `teilweise` when other data was stored, else `fehler` (exit status 1). A single missed day can be fetched by hand with the backfill (marked `rekonstruiert` = 1):
+```bash
+python3 backfill_finra.py --from 2026-12-18 --to 2026-12-18
+```
+
+### Backfill: backfill_finra.py (run once, by hand)
+After `schema.sql` has created the FINRA tables:
+```bash
+source venv/bin/activate
+python3 backfill_finra.py            # 2025-11-11 to the trading day before the newest one
+python3 backfill_finra.py --from 2025-11-11 --to 2026-12-21
+```
+- Short volume: every trading day of the range, filtered like the nightly job (the tickers collected that day plus SPY and IWM).
+- Short interest: every settlement date published from `--from` to today, plus the last one published before `--from` (the value current on that day), for every ticker collected so far plus SPY and IWM, with its publication date.
+
+All rows are marked `rekonstruiert` = 1. A short-volume day that already has rows, and a settlement date with a row for every wanted ticker, is skipped without a download; a settlement date with wanted tickers missing (collected for the first time after it was stored, or not in FINRA's file) is downloaded again and only those tickers are added, so a rerun fills such gaps. Stored keys are never written again, so rows of the nightly job stay as they are and an interrupted run (Ctrl-C) continues when started again. With the request pacing the ~280 trading days take about 15 minutes; progress is printed. The run is logged as `backfill_finra` in `sammel_lauf`; a file missing on the CDN makes it `teilweise` (reported via Telegram). FINRA keeps years of history, so there is no deadline. The nightly job only looks 10 days (short volume) and 30 days (short interest) back, so run the backfill once after deploying it.
 
 ## Starting the FastAPI Backend
 To launch the API server so it can be accessed within your local network (for example by Grafana):
