@@ -161,6 +161,7 @@ class Condition:
 
 
 FILTER_RE = re.compile(r"^(>=|<=|!=|=|>|<)\s*(.*)$", re.S)
+THOUSANDS_RE = re.compile(r"[+-]?[0-9]{1,3}(,[0-9]{3})+(\.[0-9]*)?")
 
 
 def parse_filter(column, text):
@@ -171,6 +172,7 @@ def parse_filter(column, text):
       =GME       equals;  != not equal;  >, >=, <, <= compare
       a..b       range from a to b (both included)
       empty      empty (NULL);  !empty  not empty
+    Numbers: 1,234.5 (period = decimal point, commas only between thousands)
     """
     text = (text or "").strip()
     if not text:
@@ -200,9 +202,12 @@ def parse_filter(column, text):
 def convert_value(column, raw):
     """Check and convert a filter value for the column's type."""
     kind = column.kind
+    if kind == "number" and "," in raw and not THOUSANDS_RE.fullmatch(raw):
+        raise QueryError(f"Filter for '{column.name}': '{raw}' has a misplaced comma. Use a period as"
+                         " the decimal point (0.5) and commas only between thousands (1,000).")
     try:
         if kind == "number":
-            value = Decimal(raw.replace(",", "."))
+            value = Decimal(raw.replace(",", ""))
             if not value.is_finite():
                 raise InvalidOperation
             return value

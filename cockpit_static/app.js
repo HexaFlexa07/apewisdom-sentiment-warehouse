@@ -396,7 +396,7 @@ async function showTable(token, name, params) {
       el("span", { class: "muted" }, `${fmtNumber(data.total)} rows`),
       el("span", { class: "spacer" }),
       el("a", { href: `/api/tables/${encodeURIComponent(name)}/csv?${csvParams.toString()}`, download: true }, "Export CSV")),
-    el("div", { class: "note" }, "Filter: text = contains · =x exact · != not equal · >, >=, <, <= · a..b range · empty / !empty. Enter or “Filter” applies it."),
+    el("div", { class: "note" }, "Filter: text = contains · =x exact · != not equal · >, >=, <, <= · a..b range · empty / !empty · numbers like 1,234.5. Enter or “Filter” applies it."),
     el("div", { class: "tablewrap" }, el("table", {}, el("thead", {}, header, filters), el("tbody", {}, body))),
     el("div", { class: "toolbar" },
       el("button", { disabled: data.page <= 1, onclick: () => goPage(1) }, "«"),

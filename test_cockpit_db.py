@@ -83,9 +83,31 @@ class FilterTest(unittest.TestCase):
                          db.Condition("Date", "between", date(2026, 12, 1), date(2026, 12, 20)))
         self.assertEqual(cond("borrow_snapshot", "fee_pct", "empty").op, "null")
         self.assertEqual(cond("borrow_snapshot", "fee_pct", "!EMPTY").op, "notnull")
-        self.assertEqual(cond("borrow_snapshot", "fee_pct", ">0,5").value, Decimal("0.5"))
+        self.assertEqual(cond("borrow_snapshot", "fee_pct", ">0.5").value, Decimal("0.5"))
         self.assertEqual(cond("collector_run", "start_utc", ">=2026-12-01").value,
                          datetime(2026, 12, 1))
+
+    def test_commas_between_thousands_are_accepted_in_every_number_form(self):
+        for text, number in (("1,000", "1000"), ("10,000,000", "10000000"),
+                             ("-1,234.5", "-1234.5"), ("999,999.25", "999999.25")):
+            for op in ("", "=", "!=", ">", ">=", "<", "<="):
+                with self.subTest(text=op + text):
+                    self.assertEqual(cond("borrow_snapshot", "fee_pct", op + text),
+                                     db.Condition("fee_pct", op or "=", Decimal(number)))
+        self.assertEqual(cond("apewisdom_daily", "Mentions", "1,000..10,000,000"),
+                         db.Condition("Mentions", "between", Decimal(1000), Decimal(10000000)))
+
+    def test_other_commas_are_rejected_in_every_number_form(self):
+        for number in ("0,5", "1,00", "1000,000", "1,0000", "1,000,00", ",000", "1,", "1,,000",
+                       "1.000,5", "1.5,000"):
+            for text in [op + number for op in ("", "=", "!=", ">", ">=", "<", "<=")] + [
+                    f"{number}..9", f"0..{number}"]:
+                with self.subTest(text=text), self.assertRaisesRegex(db.QueryError, "comma"):
+                    cond("borrow_snapshot", "fee_pct", text)
+
+    def test_commas_in_text_filters_are_kept(self):
+        self.assertEqual(cond("apewisdom_daily", "Name", "Foo, Inc"),
+                         db.Condition("Name", "contains", "Foo, Inc"))
 
     def test_values_are_checked_against_the_column_type(self):
         for column, text in (("Rank", "abc"), ("Rank", ">NaN"), ("Date", "yesterday"),
