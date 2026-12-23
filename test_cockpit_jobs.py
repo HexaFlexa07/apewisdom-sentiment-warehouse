@@ -8,6 +8,7 @@ Run with: python3 -m unittest test_cockpit_jobs
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -179,10 +180,39 @@ class RunnerTest(unittest.TestCase):
 
     def test_run_without_exit_code_is_running_while_its_process_lives(self):
         meta = {"id": "x", "job": "backup", "pid": 900, "exitcode": None}
-        self.assertEqual(self.runner.run_state(meta, [(900, ["/usr/bin/python3", "backup.py"])]),
-                         "laeuft")
-        self.assertEqual(self.runner.run_state(meta, [(900, ["/usr/bin/vim"])]), "unbekannt")
-        self.assertEqual(self.runner.run_state({**meta, "exitcode": 1}, []), "fertig")
+
+        def state(meta, processes):
+            return self.runner.with_state(meta, processes)["zustand"]
+
+        self.assertEqual(state(meta, [(900, ["/usr/bin/python3", "backup.py"])]), "laeuft")
+        self.assertEqual(state(meta, [(900, ["/usr/bin/vim"])]), "unbekannt")
+        self.assertEqual(state({**meta, "exitcode": 1}, []), "fertig")
+
+    def test_run_is_not_unknown_while_its_exit_code_is_being_recorded(self):
+        exited = threading.Event()
+        self.addCleanup(exited.set)
+
+        class SlowProcess(FakeProcess):
+            def wait(self):
+                exited.wait()
+                return self.code
+
+        self.popen.return_value = SlowProcess()
+        meta = self.runner.start("backup")
+        self.assertEqual(self.runner.read(meta["id"])["zustand"], "laeuft")
+        exited.set()
+        for waiter in self.runner.waiters:
+            waiter.join()
+        done = self.runner.read(meta["id"])
+        self.assertEqual((done["zustand"], done["exitcode"]), ("fertig", 0))
+
+    def test_stale_metadata_is_reread_once_the_process_is_gone(self):
+        meta = self.runner.start("backup")
+        for waiter in self.runner.waiters:
+            waiter.join()
+        stale = {**meta, "exitcode": None}
+        settled = self.runner.with_state(stale, [])
+        self.assertEqual((settled["zustand"], settled["exitcode"]), ("fertig", 0))
 
     def test_old_runs_are_pruned(self):
         run_dir = Path(self.tmp.name)

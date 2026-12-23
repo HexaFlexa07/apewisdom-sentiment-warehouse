@@ -263,7 +263,7 @@ class Runner:
             meta = {"id": run_id, "job": job.id, "label": job.label, "argv": argv,
                     "pid": proc.pid, "start": now_iso(), "ende": None, "exitcode": None}
             self._write_meta(meta)
-        waiter = threading.Thread(target=self._wait, args=(proc, meta), daemon=True)
+        waiter = threading.Thread(target=self._wait, args=(proc, meta), name=run_id, daemon=True)
         waiter.start()
         self.waiters = [w for w in self.waiters if w.is_alive()] + [waiter]
         self.prune()
@@ -290,21 +290,26 @@ class Runner:
         except (OSError, ValueError):
             raise JobError("Unbekannter Lauf.") from None
 
-    def run_state(self, meta, processes=None):
-        """'laeuft', 'fertig' or 'unbekannt' (ended without a recorded exit
-        code, e.g. the app restarted while it ran and it has ended since)."""
-        if meta.get("exitcode") is not None:
-            return "fertig"
-        job = JOBS_BY_ID.get(meta.get("job"))
-        processes = self.processes() if processes is None else processes
-        if job and meta.get("pid") in running_pids(job, processes):
-            return "laeuft"
-        return "unbekannt"
+    def with_state(self, meta, processes=None):
+        """The run's metadata with its state: 'laeuft', 'fertig' or 'unbekannt'
+        (ended without a recorded exit code, e.g. the app restarted while it
+        ran and it has ended since)."""
+        if meta.get("exitcode") is None:
+            if any(w.name == meta.get("id") and w.is_alive() for w in self.waiters):
+                return {**meta, "zustand": "laeuft"}
+            job = JOBS_BY_ID.get(meta.get("job"))
+            processes = self.processes() if processes is None else processes
+            if job and meta.get("pid") in running_pids(job, processes):
+                return {**meta, "zustand": "laeuft"}
+            try:
+                meta = self._read_meta(meta.get("id"))
+            except JobError:
+                pass
+        return {**meta, "zustand": "fertig" if meta.get("exitcode") is not None else "unbekannt"}
 
     def read(self, run_id, offset=0, limit=256 * 1024):
         """The run's state and its output from byte offset on."""
-        meta = self._read_meta(run_id)
-        state = self.run_state(meta)
+        meta = self.with_state(self._read_meta(run_id))
         log_path = self.paths.run_dir / f"{run_id}.log"
         offset = max(0, int(offset))
         try:
@@ -321,7 +326,7 @@ class Runner:
             if cut > 0 and chunk[cut - 1] >= 0xC0:
                 cut -= 1
         text = chunk[:cut].decode("utf-8", "replace")
-        return {**meta, "zustand": state, "ausgabe": text, "offset": offset + cut,
+        return {**meta, "ausgabe": text, "offset": offset + cut,
                 "mehr": len(chunk) == limit}
 
     def recent(self, count=20):
@@ -336,7 +341,7 @@ class Runner:
                 continue
             if meta.get("exitcode") is None and processes is None:
                 processes = self.processes()
-            runs.append({**meta, "zustand": self.run_state(meta, processes or [])})
+            runs.append(self.with_state(meta, processes or []))
         return runs
 
     def prune(self, keep=KEEP_RUNS):

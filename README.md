@@ -307,7 +307,6 @@ The address defaults to the HTTPS name of the tailnet device called `rasp`, look
 ```bash
 defaults write local.apewisdom.pi-cockpit PiHostName rasp                         # Tailscale machine name of the Pi
 defaults write local.apewisdom.pi-cockpit CockpitURL https://rasp.<tailnet>.ts.net/  # fixed address instead
-defaults write local.apewisdom.pi-cockpit TailscaleCLI /path/to/tailscale
 ```
 
 Build and install (needs only the Command Line Tools, `xcode-select --install`; no Xcode):

@@ -10,8 +10,9 @@
 //   CockpitURL    URL of the web app. Default: https://<the Pi's MagicDNS name>/,
 //                 looked up in `tailscale status --json` by the machine name.
 //   PiHostName    Tailscale machine name of the Pi. Default: rasp.
-//   TailscaleCLI  Path of the Tailscale CLI. Default: the one inside
-//                 /Applications/Tailscale.app, else `tailscale` from Homebrew.
+//
+// The Tailscale CLI is the one inside /Applications/Tailscale.app, else
+// `tailscale` from Homebrew.
 //
 // Build with build.sh (Command Line Tools are enough, no Xcode).
 
@@ -41,9 +42,8 @@ struct CommandResult {
 final class Tailscale {
     let cli: String
 
-    init?(override: String?) {
-        let candidates = [override].compactMap { $0 } + cliCandidates
-        guard let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    init?() {
+        guard let found = cliCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
         else { return nil }
         cli = found
     }
@@ -185,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let piHost = settings.string(forKey: "PiHostName") ?? defaultPiHost
         work.async { [self] in
             defer { DispatchQueue.main.async { self.connecting = false } }
-            guard let ts = tailscale ?? Tailscale(override: settings.string(forKey: "TailscaleCLI")) else {
+            guard let ts = tailscale ?? Tailscale() else {
                 showMessage("Tailscale nicht gefunden",
                             "Das Tailscale-Programm fehlt. Erwartet unter \(cliCandidates[0]).")
                 return
