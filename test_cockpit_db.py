@@ -99,7 +99,7 @@ class FilterTest(unittest.TestCase):
 
     def test_other_commas_are_rejected_in_every_number_form(self):
         for number in ("0,5", "1,00", "1000,000", "1,0000", "1,000,00", ",000", "1,", "1,,000",
-                       "1.000,5", "1.5,000"):
+                       "1.000,5", "1.5,000", "0,391", "-0,391", "00,391", "012,345"):
             for text in [op + number for op in ("", "=", "!=", ">", ">=", "<", "<=")] + [
                     f"{number}..9", f"0..{number}"]:
                 with self.subTest(text=text), self.assertRaisesRegex(db.QueryError, "comma"):
