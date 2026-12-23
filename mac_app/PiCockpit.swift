@@ -192,8 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
             tailscale = ts
             showMessage("Tailscale wird eingeschaltet …", nil, spinner: true)
-            var state = ts.backendState()
-            if state == nil {
+            if ts.backendState() == nil {
                 // The CLI needs the Tailscale app (its network extension) running.
                 log("Tailscale does not answer; opening \(tailscaleAppPath)")
                 DispatchQueue.main.sync {
@@ -202,11 +201,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: tailscaleAppPath),
                                                        configuration: conf)
                 }
-                state = waitFor(seconds: 30) { ts.backendState() }
+            }
+            let state = waitFor(seconds: 30) { () -> String? in
+                guard let s = ts.backendState(), s != "NoState", s != "Starting" else { return nil }
+                return s
             }
             guard let current = state else {
                 showMessage("Tailscale antwortet nicht",
-                            "Die Tailscale-App ließ sich nicht erreichen. Ist sie installiert und gestartet?")
+                            "Die Tailscale-App ließ sich nicht erreichen oder wurde nicht fertig mit dem Verbinden. "
+                            + "Ist sie installiert und gestartet?")
                 return
             }
             log("Tailscale state at start: \(current)")
@@ -215,7 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                             "Bitte einmal in der Tailscale-App anmelden und dann erneut versuchen.")
                 return
             }
-            if current != "Running" {
+            if current == "Stopped" {
                 switchedOn = true
                 let result = ts.up()
                 log("tailscale up: \(result.ok ? "ok" : result.output)")
