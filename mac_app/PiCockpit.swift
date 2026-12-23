@@ -54,6 +54,12 @@ final class Tailscale {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cli)
         process.arguments = args
+        // The Mac App Store build of Tailscale.app's binary acts as the CLI only
+        // when it sees a terminal (TERM) or TAILSCALE_BE_CLI=1; started from the
+        // Dock there is no terminal, and it would try to start its GUI instead.
+        var environment = ProcessInfo.processInfo.environment
+        environment["TAILSCALE_BE_CLI"] = "1"
+        process.environment = environment
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("pi-cockpit-\(UUID().uuidString).out")
         FileManager.default.createFile(atPath: tmp.path, contents: nil)

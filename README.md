@@ -353,7 +353,7 @@ Starting it by hand for a test: `venv/bin/python3 -m uvicorn cockpit:app --host 
 
 ### Mac App
 `mac_app/` builds "Pi-Cockpit.app", which opens the cockpit with one click from the Dock:
-1. On launch it switches Tailscale on with the Tailscale CLI (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, else `tailscale` from Homebrew; if the Tailscale app is not running, it is opened first). If Tailscale is not logged in, the window says so.
+1. On launch it switches Tailscale on with the Tailscale CLI (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, else `tailscale` from Homebrew; if the Tailscale app is not running, it is opened first). If Tailscale is not logged in, the window says so. The app runs the CLI with `TAILSCALE_BE_CLI=1`: the Mac App Store build of that binary acts as the CLI only when it sees a terminal or this variable, and started from the Dock it would otherwise try to start its GUI and fail ("The Tailscale GUI failed to start"). The Homebrew `tailscale` cannot talk to the App Store version's network extension, so with the App Store app installed the app's own binary is the one that works.
 2. It waits until the cockpit answers (up to 45 seconds) and shows it in its own window. If the Pi cannot be reached, the window says so and offers "Try Again" and "Change Pi Address …". CSV exports are saved to the Downloads folder.
 3. Closing the window quits the app. On quit it switches Tailscale off again, **but only if the app switched it on**; if Tailscale was already on at launch (for example for SSH to the Pi), it stays on.
 
