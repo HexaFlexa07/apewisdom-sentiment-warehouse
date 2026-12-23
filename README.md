@@ -144,17 +144,17 @@ Optionally, add a later fallback run (here at 6PM). Since the script exits witho
 Until December 2026 the tables, columns, stored values and several scripts had German names (for example `daten_sammlung`, `sammel_lauf`, `leihe.py`, status `teilweise`). [docs/name-mapping.md](docs/name-mapping.md) lists every old and new name. An existing installation is upgraded in place: `migrate_to_english.py` renames the tables (`RENAME TABLE`) and columns (`ALTER TABLE ... RENAME COLUMN`) and maps the stored status, job, kind and method values (`UPDATE`); no data is copied, dropped or reloaded, and the remarks of runs logged before keep their German text. It needs MariaDB 10.5.2 or later (or MySQL 8). It compares the row count of every table before and after, can be run again safely (a second run reports "Nothing to do") and refuses, before it changes anything, when the database is in a state it does not expect.
 
 Deploy checklist, on the Pi as the user whose crontab runs the jobs, in the project folder (the project folder is now `~/project`; step 3 moves an installation from `~/projekt`):
-1. Back up the database to a file that the backup rotation never deletes, and check it ends with `-- Dump completed`:
-   ```bash
-   mysqldump --single-transaction apewisdom_database | gzip > ~/backup/before-english-names.sql.gz
-   gunzip -c ~/backup/before-english-names.sql.gz | tail -n 1
-   ```
-2. Stop everything that uses the database: comment out the project's lines with `crontab -e` (first save a copy with `crontab -l > ~/crontab-before-english-names.txt`), then stop the Pi-Cockpit, the FastAPI backend and Grafana, and make sure no job is still running:
+1. Stop everything that uses the database: comment out the project's lines with `crontab -e` (first save a copy with `crontab -l > ~/crontab-before-english-names.txt`), then stop the Pi-Cockpit, the FastAPI backend and Grafana, and make sure no job is still running:
    ```bash
    sudo systemctl stop cockpit@<user>
    pkill -f "uvicorn api:app"      # or stop the service that runs start_api.sh
    sudo systemctl stop grafana-server
    pgrep -af "ApeWisdom.py|leihe.py|marktdaten.py|aktien.py|finra.py|backfill_|backup.py"   # must print nothing
+   ```
+2. Back up the database to a file that the backup rotation never deletes, and check it ends with `-- Dump completed`:
+   ```bash
+   mysqldump --single-transaction apewisdom_database | gzip > ~/backup/before-english-names.sql.gz
+   gunzip -c ~/backup/before-english-names.sql.gz | tail -n 1
    ```
 3. Move the project folder, update the code and recreate the venv (a moved venv keeps the old folder in the first line of its scripts, so it is built again):
    ```bash
