@@ -119,6 +119,16 @@ func cockpitURL(status: [String: Any]?, piHost: String) -> URL? {
     return nil
 }
 
+func isIPAddress(_ text: String) -> Bool {
+    let bare = text.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    var v4 = in_addr(), v6 = in6_addr()
+    return inet_pton(AF_INET, bare, &v4) == 1 || inet_pton(AF_INET6, bare, &v6) == 1
+}
+
+struct AddressError: Error {
+    let hint: String
+}
+
 func htmlEscape(_ text: String) -> String {
     text.replacingOccurrences(of: "&", with: "&amp;")
         .replacingOccurrences(of: "<", with: "&lt;")
@@ -138,6 +148,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var tailscale: Tailscale?
     var cockpit: URL?
     var connecting = false
+    private var _addressChanged = false
+    /// Set when the address is changed while connecting: the running attempt
+    /// stops and a new one starts with the new address.
+    var addressChanged: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _addressChanged }
+        set { lock.lock(); _addressChanged = newValue; lock.unlock() }
+    }
     private var _switchedOn = false
     /// True once this app has started the Tailscale app or asked Tailscale to
     /// come up: only then is it switched off again on quit.
@@ -186,9 +203,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return
         }
         connecting = true
-        let piHost = settings.string(forKey: "PiHostName") ?? ""
         work.async { [self] in
-            defer { DispatchQueue.main.async { self.connecting = false } }
+            defer {
+                DispatchQueue.main.async {
+                    self.connecting = false
+                    if self.addressChanged {
+                        self.addressChanged = false
+                        self.connect()
+                    }
+                }
+            }
             guard let ts = tailscale ?? Tailscale() else {
                 showMessage("Tailscale nicht gefunden",
                             "Das Tailscale-Programm fehlt. Erwartet unter \(cliCandidates[0]).")
@@ -232,6 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     return
                 }
             }
+            let piHost = settings.string(forKey: "PiHostName") ?? ""
             let configured = settings.string(forKey: "CockpitURL").flatMap { URL(string: $0) }
             guard let url = configured ?? cockpitURL(status: ts.status(), piHost: piHost) else {
                 showMessage("Adresse des Pi unbekannt",
@@ -241,7 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
             cockpit = url
             showMessage("Verbinde mit dem Pi …", url.absoluteString, spinner: true)
-            if waitFor(seconds: 45, { ping(url) ? true : nil }) == nil {
+            let reached = waitFor(seconds: 45) { self.addressChanged ? false : (ping(url) ? true : nil) }
+            if addressChanged { return }
+            if reached == nil {
                 showMessage("Der Pi ist nicht erreichbar",
                             "Unter \(url.absoluteString) antwortet das Pi-Cockpit nicht. Läuft der Pi? "
                             + "Auf dem Pi prüfen: systemctl status 'cockpit@*' und tailscale serve status.",
@@ -277,19 +304,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             panel.window.initialFirstResponder = field
             guard panel.runModal() == .alertFirstButtonReturn else { return false }
             let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let stored = storeAddress(text) {
-                log("Pi address set: \(stored)")
+            do {
+                log("Pi address set: \(try storeAddress(text))")
                 return true
+            } catch {
+                hint = "\n\n" + ((error as? AddressError)?.hint ?? "")
             }
-            hint = "\n\n„\(text)“ ist kein gültiger Name und keine Adresse."
         }
     }
 
     /// Stores a machine name as PiHostName, or a URL / full DNS name as CockpitURL.
-    func storeAddress(_ text: String) -> String? {
+    /// IP addresses are refused: the certificate of `tailscale serve` only
+    /// covers the Pi's MagicDNS name.
+    func storeAddress(_ text: String) throws -> String {
+        let ipHint = AddressError(hint: "„\(text)“ ist eine IP-Adresse. Bitte den Namen des Pi in Tailscale "
+            + "eingeben: das Pi-Cockpit ist nur unter diesem Namen erreichbar, nicht unter der IP.")
+        let invalid = AddressError(hint: "„\(text)“ ist kein gültiger Name und keine Adresse.")
         let lowered = text.lowercased()
         var url: URL?
-        if lowered.hasPrefix("https://") || lowered.hasPrefix("http://") {
+        if isIPAddress(text) {
+            throw ipHint
+        } else if lowered.hasPrefix("https://") || lowered.hasPrefix("http://") {
             url = URL(string: text.hasSuffix("/") ? text : text + "/")
         } else if text.contains(".") {
             url = URL(string: "https://\(text)/")
@@ -298,7 +333,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             settings.removeObject(forKey: "CockpitURL")
             return text
         }
-        guard let found = url, let host = found.host, !host.isEmpty else { return nil }
+        guard let found = url, let host = found.host, !host.isEmpty else { throw invalid }
+        if isIPAddress(host) { throw ipHint }
         settings.set(found.absoluteString, forKey: "CockpitURL")
         settings.removeObject(forKey: "PiHostName")
         return found.absoluteString
@@ -307,7 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func changeAddress(_ sender: Any?) {
         if askForAddress(firstLaunch: false) {
             cockpit = nil
-            connect()
+            if connecting { addressChanged = true } else { connect() }
         }
     }
 

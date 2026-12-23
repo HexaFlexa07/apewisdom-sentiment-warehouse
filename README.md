@@ -303,7 +303,7 @@ Starting it by hand for a test: `venv/bin/python3 -m uvicorn cockpit:app --host 
 2. It waits until the cockpit answers (up to 45 seconds) and shows it in its own window. If the Pi cannot be reached, the window says so and offers "Erneut versuchen" and "Pi-Adresse ändern …". CSV exports are saved to the Downloads folder.
 3. Closing the window quits the app. On quit it switches Tailscale off again, **but only if the app switched it on**; if Tailscale was already on at launch (for example for SSH to the Pi), it stays on.
 
-At the first launch the app asks once for the Pi's machine name in Tailscale (as the Tailscale app shows it) and stores it; later launches start right away. The cockpit's address is then the HTTPS name of that tailnet device, looked up in `tailscale status`, so no tailnet name has to be entered. A full address (`https://…`) can be given instead. To change it later use "Pi-Adresse ändern …" in the app menu, or set it in a terminal:
+At the first launch the app asks once for the Pi's machine name in Tailscale (as the Tailscale app shows it, not its IP address: the certificate of `tailscale serve` only covers that name, so an IP address is refused) and stores it; later launches start right away. The cockpit's address is then the HTTPS name of that tailnet device, looked up in `tailscale status`, so no tailnet name has to be entered. A full address (`https://…`) can be given instead. To change it later use "Pi-Adresse ändern …" in the app menu, or set it in a terminal:
 ```bash
 defaults write local.apewisdom.pi-cockpit PiHostName <pi-name>                           # Tailscale machine name of the Pi
 defaults write local.apewisdom.pi-cockpit CockpitURL https://<pi-name>.<tailnet>.ts.net/  # or a fixed address instead
