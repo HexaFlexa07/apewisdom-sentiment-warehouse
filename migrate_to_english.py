@@ -15,7 +15,6 @@ It talks to MariaDB through the `mariadb` command-line client (or `mysql`),
 logging in like backup.py does: as the user running the script, through that
 user's client config or the unix socket (on Raspberry Pi OS `sudo` logs in as
 the database's root). The account needs ALTER and UPDATE on the database.
-Other client options, e.g. a user or a socket, are passed with --client-arg.
 
 Safe to run again: every step looks at the live schema first and is skipped
 when it is done already, so a second run, or a run after an interrupted one,
@@ -212,18 +211,16 @@ def ident(name):
 class Client:
     """Runs SQL through the mariadb (or mysql) command-line client."""
 
-    def __init__(self, database=DB_NAME, client_args=(), binary=None):
-        self.binary = binary or shutil.which("mariadb") or shutil.which("mysql")
+    def __init__(self):
+        self.binary = shutil.which("mariadb") or shutil.which("mysql")
         if not self.binary:
             raise ClientError("neither the mariadb nor the mysql client was found")
-        self.database = database
-        self.client_args = list(client_args)
 
     def run(self, sql):
         """The result rows of the last statement in sql, as lists of strings
         (NULL is None)."""
-        argv = [self.binary, *self.client_args, "--batch", "--skip-column-names",
-                "--database", self.database, "--execute", sql]
+        argv = [self.binary, "--batch", "--skip-column-names",
+                "--database", DB_NAME, "--execute", sql]
         proc = subprocess.run(argv, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise ClientError(proc.stderr.strip() or f"client exited with {proc.returncode}")
@@ -541,13 +538,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true",
                         help="show the plan and the row counts, change nothing")
-    parser.add_argument("--database", default=DB_NAME, help=f"database (default {DB_NAME})")
-    parser.add_argument("--client-arg", action="append", default=[], metavar="ARG",
-                        help="extra option for the mariadb client, e.g. --client-arg=--user=root "
-                             "(repeat for several)")
     args = parser.parse_args(argv)
     try:
-        return migrate(Client(args.database, args.client_arg), args.dry_run)
+        return migrate(Client(), args.dry_run)
     except Refused as exc:
         print(f"Refused: {exc}", file=sys.stderr)
         return 2

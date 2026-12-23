@@ -134,11 +134,11 @@ German text it was written with; new runs write English remarks.
 | `test_marktdaten.py` | `test_market_data.py` |
 | `test_aktien.py` | `test_shares.py` |
 | `cockpit_laeufe/` (output of jobs started from the Pi-Cockpit) | `cockpit_runs/` |
+| `~/projekt` (project folder on the Pi, expected by `cockpit@.service`) | `~/project` |
 
 Unchanged: `ApeWisdom.py`, `finra.py`, `backfill_mcap.py`, `backfill_finra.py`,
-`backup.py`, `api.py`, the `cockpit*` files, `mac_app/`. The project folder on
-the existing Pi keeps its name (`~/projekt`, which `cockpit@.service` expects);
-the Mac app keeps its bundle id and settings (`local.apewisdom.pi-cockpit`).
+`backup.py`, `api.py`, the `cockpit*` files, `mac_app/`. The Mac app keeps its
+bundle id and settings (`local.apewisdom.pi-cockpit`).
 
 ## Interfaces
 

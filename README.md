@@ -143,7 +143,7 @@ Optionally, add a later fallback run (here at 6PM). Since the script exits witho
 ## Upgrading from the German names
 Until December 2026 the tables, columns, stored values and several scripts had German names (for example `daten_sammlung`, `sammel_lauf`, `leihe.py`, status `teilweise`). [docs/name-mapping.md](docs/name-mapping.md) lists every old and new name. An existing installation is upgraded in place: `migrate_to_english.py` renames the tables (`RENAME TABLE`) and columns (`ALTER TABLE ... RENAME COLUMN`) and maps the stored status, job, kind and method values (`UPDATE`); no data is copied, dropped or reloaded, and the remarks of runs logged before keep their German text. It needs MariaDB 10.5.2 or later (or MySQL 8). It compares the row count of every table before and after, can be run again safely (a second run reports "Nothing to do") and refuses, before it changes anything, when the database is in a state it does not expect.
 
-Deploy checklist, on the Pi as the user whose crontab runs the jobs, in the project folder:
+Deploy checklist, on the Pi as the user whose crontab runs the jobs, in the project folder (the project folder is now `~/project`; step 3 moves an installation from `~/projekt`):
 1. Back up the database to a file that the backup rotation never deletes, and check it ends with `-- Dump completed`:
    ```bash
    mysqldump --single-transaction apewisdom_database | gzip > ~/backup/before-english-names.sql.gz
@@ -156,26 +156,39 @@ Deploy checklist, on the Pi as the user whose crontab runs the jobs, in the proj
    sudo systemctl stop grafana-server
    pgrep -af "ApeWisdom.py|leihe.py|marktdaten.py|aktien.py|finra.py|backfill_|backup.py"   # must print nothing
    ```
-3. Update the code and migrate (first show the plan, then run it; it prints the row counts before and after, all must say `ok`):
+3. Move the project folder, update the code and recreate the venv (a moved venv keeps the old folder in the first line of its scripts, so it is built again):
    ```bash
+   mv ~/projekt ~/project
+   cd ~/project
    git pull
+   rm -rf venv
+   python3 -m venv venv
+   venv/bin/pip install -r requirements.txt
+   ```
+4. Migrate (first show the plan, then run it; it prints the row counts before and after, all must say `ok`):
+   ```bash
    sudo python3 migrate_to_english.py --dry-run
    sudo python3 migrate_to_english.py
    sudo python3 migrate_to_english.py      # check: "Nothing to do"
    ```
-   `sudo` lets the `mariadb` client log in as the database's root through the unix socket; the collectors' own account may only `SELECT` and `INSERT`. Another account (with `ALTER` and `UPDATE` on the database) can be given in a client option file: `--client-arg=--defaults-extra-file=<file with a [client] section holding user and password>`.
-4. Swap the crontab entries: in `crontab -e`, uncomment the lines and replace the old script names, `leihe.py` with `borrow.py` (both slots), `marktdaten.py` with `market_data.py` and `aktien.py` with `shares.py`, so they read as in [Automation](#4-automation-cronjob) (`ApeWisdom.py`, `finra.py` and `backup.py` keep their names).
-5. Restart the services. The Pi-Cockpit now keeps the output of jobs started from it in `cockpit_runs/`; the old `cockpit_laeufe/` folder is no longer read and can be deleted.
+   `sudo` lets the `mariadb` client log in as the database's root through the unix socket; the collectors' own account may only `SELECT` and `INSERT`.
+5. Swap the crontab entries: in `crontab -e`, uncomment the lines, change the folder in every path to `~/project` (for example `/home/<user>/project/venv/bin/python3 /home/<user>/project/ApeWisdom.py >> /home/<user>/project/cron.log`, also in the backup line) and replace the old script names, `leihe.py` with `borrow.py` (both slots), `marktdaten.py` with `market_data.py` and `aktien.py` with `shares.py`, so they read as in [Automation](#4-automation-cronjob) (`ApeWisdom.py`, `finra.py` and `backup.py` keep their names).
+6. Point the system services to the new folder: if the FastAPI backend runs as a service, change the path to `start_api.sh` (and its `WorkingDirectory`, if set) in its unit file with `sudo systemctl edit --full <its name>`. Then install the new `cockpit@.service`, which expects `~/project`:
+   ```bash
+   sudo cp cockpit@.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   ```
+7. Restart the services. The Pi-Cockpit now keeps the output of jobs started from it in `cockpit_runs/`; the old `cockpit_laeufe/` folder is no longer read and can be deleted.
    ```bash
    sudo systemctl start cockpit@<user>
    ./start_api.sh &                 # or start its service
    sudo systemctl start grafana-server
    rm -rf cockpit_laeufe
    ```
-6. Re-import the Grafana dashboard: in Grafana, Dashboards > New > Import, upload `Grafana_Dashboard.json` and overwrite the existing "ApeWisdom" dashboard (its queries now read `apewisdom_daily`). Panels or queries of your own that use the old names must be changed by hand, see [docs/name-mapping.md](docs/name-mapping.md).
-7. Check: the Pi-Cockpit's status page shows the last runs of every job (the history carries over under the new job names), and `curl -s "http://localhost:8000/ticker/GME/range"` answers.
+8. Re-import the Grafana dashboard: in Grafana, Dashboards > New > Import, upload `Grafana_Dashboard.json` and overwrite the existing "ApeWisdom" dashboard (its queries now read `apewisdom_daily`). Panels or queries of your own that use the old names must be changed by hand, see [docs/name-mapping.md](docs/name-mapping.md).
+9. Check: the Pi-Cockpit's status page shows the last runs of every job (the history carries over under the new job names), and `curl -s "http://localhost:8000/ticker/GME/range"` answers.
 
-If something goes wrong, restore the backup into an emptied database (`sudo mariadb -e 'DROP DATABASE apewisdom_database; CREATE DATABASE apewisdom_database'`, then `gunzip -c ~/backup/before-english-names.sql.gz | sudo mariadb apewisdom_database`), go back to the previous version of the code (`git checkout` the commit before) and put the saved crontab back (`crontab ~/crontab-before-english-names.txt`).
+If something goes wrong, restore the backup into an emptied database (`sudo mariadb -e 'DROP DATABASE apewisdom_database; CREATE DATABASE apewisdom_database'`, then `gunzip -c ~/backup/before-english-names.sql.gz | sudo mariadb apewisdom_database`), go back to the previous version of the code (`git checkout` the commit before), move the folder back (`mv ~/project ~/projekt`) and recreate its venv as in step 3, reinstall that version's `cockpit@.service` as in step 6, undo the change to the FastAPI unit and put the saved crontab back (`crontab ~/crontab-before-english-names.txt`).
 
 ## How to Run
 Manually running the data collector (safe at any time: if today's data is already stored, nothing is fetched or changed):
@@ -316,8 +329,8 @@ Optional: `RO_DB_HOST` and `RO_DB_PORT` (default `localhost`, 3306). The cockpit
 
 ### Deploying the Pi-Cockpit on the Pi
 The app needs no new packages (FastAPI, uvicorn, PyMySQL and python-dotenv are in `requirements.txt` already) and runs as its own service next to `api.py` (port 8000) and Grafana (port 3000), which stay as they are.
-1. Update the project folder (e.g. `git pull` in `~/projekt`, the folder name the unit file expects) and create the read-only account and the `.env` entries above.
-2. Install and start the service. `cockpit@.service` is a template: the part after `@` is the user whose crontab runs the jobs (the app and the jobs it starts run as this user), and the project is expected in that user's `~/projekt` (if it lives elsewhere, adjust `WorkingDirectory` and `ExecStart` in the copied file). Replace `<user>` with that user name (`whoami` as that user prints it):
+1. Update the project folder (e.g. `git pull` in `~/project`, the folder name the unit file expects; an installation in the former folder is moved as in [Upgrading from the German names](#upgrading-from-the-german-names)) and create the read-only account and the `.env` entries above.
+2. Install and start the service. `cockpit@.service` is a template: the part after `@` is the user whose crontab runs the jobs (the app and the jobs it starts run as this user), and the project is expected in that user's `~/project` (if it lives elsewhere, adjust `WorkingDirectory` and `ExecStart` in the copied file). Replace `<user>` with that user name (`whoami` as that user prints it):
    ```bash
    sudo cp cockpit@.service /etc/systemd/system/
    sudo systemctl daemon-reload
