@@ -1,4 +1,4 @@
-// Draws the app icon (the cockpit's bar chart, as in cockpit_static/icon.svg)
+// Draws the app icon (the cockpit's bar chart, as in cockpit/cockpit_static/icon.svg)
 // as a 1024x1024 PNG. Used by build.sh: swift make_icon.swift <out.png>
 
 import Cocoa
