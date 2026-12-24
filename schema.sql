@@ -5,11 +5,6 @@
 --
 --   mysql -u <user> -p apewisdom_database < schema.sql
 --
--- A database created before the tables and columns had English names is
--- upgraded with migrate_to_english.py first (see the README); running this
--- file on such a database before the migration would add empty tables next
--- to the old ones.
---
 -- Collation utf8mb4_0900_ai_ci: MySQL 8's default; MariaDB accepts it since
 -- 11.4.5 as an alias of utf8mb4_uca1400_nopad_ai_ci (so also on 11.8).
 -- `Rank` is a reserved word in MySQL 8 (not in MariaDB): quote it there.
@@ -46,8 +41,7 @@ CREATE TABLE IF NOT EXISTS `apewisdom_daily` (
 --   api_count / api_pages / pages_ok: the API's 'count' and 'pages' and the
 --            pages fetched with results; rows_written: rows inserted by the run
 --   source_timestamp: the source's own timestamp, e.g. the IBKR '#BOF|...' header
---   remark:  free text; runs logged before the English names kept their
---            German remarks
+--   remark:  free text
 CREATE TABLE IF NOT EXISTS `collector_run` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `job` varchar(20) NOT NULL,
