@@ -15,8 +15,8 @@ from unittest import mock
 import mysql.connector
 import requests
 
-import borrow
-import collector_common
+from collectors import borrow
+from collectors import collector_common
 
 ENV = {"DB_PASSWORD": "pw", "TELEGRAM_BOT_TOKEN": "123:secret", "TELEGRAM_CHAT_ID": "42"}
 

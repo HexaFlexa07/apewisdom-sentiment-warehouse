@@ -13,10 +13,10 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
 
-import collector_common
-import market_sources
-import shares
-from test_market_data import ENV, FakeDb, FakeHttp, FakeResponse
+from collectors import collector_common
+from collectors import market_sources
+from collectors import shares
+from tests.test_market_data import ENV, FakeDb, FakeHttp, FakeResponse
 
 DAY = date(2026, 12, 18)
 BIG = 50_000_000_000.0

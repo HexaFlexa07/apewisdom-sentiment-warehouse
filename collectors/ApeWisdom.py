@@ -37,7 +37,7 @@ import mysql.connector
 import requests
 from dotenv import load_dotenv
 
-from collector_common import (
+from collectors.collector_common import (
     DB_RETRY_DELAYS,
     DUPLICATE_KEY_ERRNO,
     HTTP_TIMEOUT,

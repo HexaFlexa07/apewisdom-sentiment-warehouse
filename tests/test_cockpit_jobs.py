@@ -2,20 +2,17 @@
 refusal to start a job that is already running.
 
 No real job is started: Popen and the process table are replaced.
-Run with: python3 -m unittest test_cockpit_jobs
+Run with: python3 -m unittest tests.test_cockpit_jobs
 """
 
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import cockpit_jobs as jobs  # noqa: E402
+from cockpit import cockpit_jobs as jobs
 
 PROJECT = Path("/home/<user>/project")
 
@@ -23,7 +20,7 @@ PROJECT = Path("/home/<user>/project")
 def paths(run_dir):
     return jobs.Paths(project_dir=PROJECT, venv_python=PROJECT / "venv/bin/python3",
                       system_python=Path("/usr/bin/python3"), run_dir=Path(run_dir),
-                      work_dir=Path("/home/<user>"))
+                      work_dir=PROJECT)
 
 
 class FakeProcess:
@@ -39,13 +36,19 @@ class AllowlistTest(unittest.TestCase):
     def test_exactly_the_scheduled_jobs_with_their_fixed_arguments(self):
         self.assertEqual(
             {job.id: (job.script, job.args, job.interpreter) for job in jobs.JOBS},
-            {"apewisdom": ("ApeWisdom.py", (), "venv"),
-             "borrow_1605": ("borrow.py", ("--slot", "1605"), "venv"),
-             "borrow_2145": ("borrow.py", ("--slot", "2145"), "venv"),
-             "finra": ("finra.py", (), "venv"),
-             "market_data": ("market_data.py", (), "venv"),
-             "shares": ("shares.py", (), "venv"),
+            {"apewisdom": ("collectors/ApeWisdom.py", (), "venv"),
+             "borrow_1605": ("collectors/borrow.py", ("--slot", "1605"), "venv"),
+             "borrow_2145": ("collectors/borrow.py", ("--slot", "2145"), "venv"),
+             "finra": ("collectors/finra.py", (), "venv"),
+             "market_data": ("collectors/market_data.py", (), "venv"),
+             "shares": ("collectors/shares.py", (), "venv"),
              "backup": ("backup.py", (), "system")})
+
+    def test_every_job_script_exists_in_the_project(self):
+        root = Path(jobs.__file__).resolve().parent.parent
+        for job in jobs.JOBS:
+            with self.subTest(job=job.id):
+                self.assertTrue((root / job.script).is_file(), job.script)
 
     def test_no_backfill_buttons(self):
         self.assertFalse([j for j in jobs.JOBS if "backfill" in j.script])
@@ -58,12 +61,16 @@ class AllowlistTest(unittest.TestCase):
     def test_commands_match_the_crontab(self):
         p = paths("/tmp/x")
         self.assertEqual(jobs.command(jobs.get_job("apewisdom"), p),
-                         ["/home/<user>/project/venv/bin/python3", "/home/<user>/project/ApeWisdom.py"])
+                         ["/home/<user>/project/venv/bin/python3", "-m", "collectors.ApeWisdom"])
         self.assertEqual(jobs.command(jobs.get_job("borrow_2145"), p),
-                         ["/home/<user>/project/venv/bin/python3", "/home/<user>/project/borrow.py",
+                         ["/home/<user>/project/venv/bin/python3", "-m", "collectors.borrow",
                           "--slot", "2145"])
         self.assertEqual(jobs.command(jobs.get_job("backup"), p),
-                         ["/usr/bin/python3", "/home/<user>/project/backup.py"])
+                         ["/usr/bin/python3", "-m", "backup"])
+
+    def test_jobs_run_in_the_project_root(self):
+        self.assertEqual(jobs.Paths.default().work_dir, jobs.PROJECT_DIR)
+        self.assertTrue((jobs.PROJECT_DIR / "collectors").is_dir())
 
     def test_cron_environment_drops_the_apps_settings(self):
         env = jobs.cron_environment({"HOME": "/home/<user>", "USER": "<user>", "PATH": "/opt/x:/usr/bin",
@@ -76,7 +83,11 @@ class AllowlistTest(unittest.TestCase):
 class MatchTest(unittest.TestCase):
     def test_cron_app_and_terminal_starts_are_recognised(self):
         apewisdom = jobs.get_job("apewisdom")
-        for argv in (["/home/<user>/project/venv/bin/python3", "/home/<user>/project/ApeWisdom.py"],
+        for argv in (["/home/<user>/project/venv/bin/python3", "-m", "collectors.ApeWisdom"],
+                     ["python3", "-u", "-m", "collectors.ApeWisdom"],
+                     ["python3", "-mcollectors.ApeWisdom"],
+                     ["/home/<user>/project/venv/bin/python3",
+                      "/home/<user>/project/collectors/ApeWisdom.py"],
                      ["python3", "ApeWisdom.py"],
                      ["/usr/bin/python3", "-u", "./ApeWisdom.py"],
                      ["/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/"
@@ -90,20 +101,25 @@ class MatchTest(unittest.TestCase):
                      ["nano", "ApeWisdom.py"],
                      ["tail", "-f", "cron.log"],
                      ["python3", "borrow.py", "--slot", "1605"],
+                     ["python3", "-m", "collectors.borrow", "--slot", "1605"],
+                     ["python3", "-m", "ApeWisdom"],
+                     ["python3", "-m", "uvicorn", "cockpit.cockpit:app"],
+                     ["python3", "-m"],
                      ["python3"]):
             with self.subTest(argv=argv):
                 self.assertFalse(jobs.matches(apewisdom, argv))
 
     def test_borrow_slots_are_separate_jobs(self):
         slot_1605, slot_2145 = jobs.get_job("borrow_1605"), jobs.get_job("borrow_2145")
-        argv = ["/home/<user>/project/venv/bin/python3", "/home/<user>/project/borrow.py", "--slot", "1605"]
+        argv = ["/home/<user>/project/venv/bin/python3", "-m", "collectors.borrow", "--slot", "1605"]
         self.assertTrue(jobs.matches(slot_1605, argv))
         self.assertFalse(jobs.matches(slot_2145, argv))
+        self.assertTrue(jobs.matches(slot_2145, ["python3", "-m", "collectors.borrow", "--slot=2145"]))
         self.assertTrue(jobs.matches(slot_2145, ["python3", "borrow.py", "--slot=2145"]))
 
     def test_running_pids_ignores_the_app_itself(self):
         backup = jobs.get_job("backup")
-        processes = [(1, ["/sbin/init"]), (77, ["/usr/bin/python3", "/p/backup.py"]),
+        processes = [(1, ["/sbin/init"]), (77, ["/usr/bin/python3", "-m", "backup"]),
                      (78, ["/usr/bin/python3", "/p/backup.py", "--dry-run"])]
         self.assertEqual(jobs.running_pids(backup, processes), [77, 78])
         with mock.patch("os.getpid", return_value=77):
@@ -125,8 +141,8 @@ class RunnerTest(unittest.TestCase):
         meta = self.runner.start("borrow_1605")
         args, kwargs = self.popen.call_args
         self.assertEqual(args[0], ["/home/<user>/project/venv/bin/python3",
-                                   "/home/<user>/project/borrow.py", "--slot", "1605"])
-        self.assertEqual(kwargs["cwd"], "/home/<user>")
+                                   "-m", "collectors.borrow", "--slot", "1605"])
+        self.assertEqual(kwargs["cwd"], "/home/<user>/project")
         self.assertEqual(kwargs["env"], {"PATH": "/usr/bin:/bin"})
         self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
@@ -137,14 +153,14 @@ class RunnerTest(unittest.TestCase):
 
     def test_job_started_by_cron_is_not_started_again(self):
         self.processes = [(555, ["/home/<user>/project/venv/bin/python3",
-                                 "/home/<user>/project/ApeWisdom.py"])]
+                                 "-m", "collectors.ApeWisdom"])]
         with self.assertRaises(jobs.AlreadyRunning) as ctx:
             self.runner.start("apewisdom")
         self.assertIn("555", str(ctx.exception))
         self.popen.assert_not_called()
 
     def test_other_slot_may_run_meanwhile(self):
-        self.processes = [(556, ["python3", "/home/<user>/project/borrow.py", "--slot", "2145"])]
+        self.processes = [(556, ["python3", "-m", "collectors.borrow", "--slot", "2145"])]
         self.runner.start("borrow_1605")
         self.popen.assert_called_once()
 
@@ -184,7 +200,7 @@ class RunnerTest(unittest.TestCase):
         def state(meta, processes):
             return self.runner.with_state(meta, processes)["state"]
 
-        self.assertEqual(state(meta, [(900, ["/usr/bin/python3", "backup.py"])]), "running")
+        self.assertEqual(state(meta, [(900, ["/usr/bin/python3", "-m", "backup"])]), "running")
         self.assertEqual(state(meta, [(900, ["/usr/bin/vim"])]), "unknown")
         self.assertEqual(state({**meta, "exitcode": 1}, []), "finished")
 

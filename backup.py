@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Nightly backup of apewisdom_database with rotation and a Telegram off-site copy.
 
-Run once a day from cron (see the README's Backup section). The script:
+Run once a day from cron (see docs/backup.md). The script:
 
 1. dumps the database with ``mysqldump --single-transaction`` and gzips it to
    ``<backup dir>/apewisdom_database_YYYY-MM-DD.sql.gz``;

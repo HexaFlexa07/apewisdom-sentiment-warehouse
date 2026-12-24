@@ -34,8 +34,8 @@ The result is COMPUTED, not observed, and goes only into mcap_reconstructed
 Idempotent: existing (Date, Ticker, method) rows are skipped, so running it
 again later only adds new days.
 
-    python3 backfill_mcap.py
-    python3 backfill_mcap.py --from 2025-11-11 --to 2026-12-21
+    python3 -m backfill.backfill_mcap
+    python3 -m backfill.backfill_mcap --from 2025-11-11 --to 2026-12-21
 """
 
 import argparse
@@ -49,7 +49,7 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 
-from collector_common import (
+from collectors.collector_common import (
     DB_RETRY_DELAYS,
     close_quietly,
     connect_db,
@@ -63,7 +63,7 @@ from collector_common import (
     short_reason,
     utc_now,
 )
-from market_sources import (
+from collectors.market_sources import (
     ALL_TICKERS_SQL,
     DEI_SHARES,
     EDGAR_INSERT_SQL,

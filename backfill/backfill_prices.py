@@ -18,8 +18,8 @@ Idempotent and resumable: a day that already has 'massive_backfill' rows is
 skipped without a call, and a stored key is never written again. Interrupt it
 (Ctrl-C) and start it again at any time.
 
-    python3 backfill_prices.py
-    python3 backfill_prices.py --from 2025-11-11 --to 2026-12-21
+    python3 -m backfill.backfill_prices
+    python3 -m backfill.backfill_prices --from 2025-11-11 --to 2026-12-21
 """
 
 import argparse
@@ -31,7 +31,7 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 
-from collector_common import (
+from collectors.collector_common import (
     DB_RETRY_DELAYS,
     close_quietly,
     connect_db,
@@ -45,7 +45,7 @@ from collector_common import (
     short_reason,
     utc_now,
 )
-from market_sources import (
+from collectors.market_sources import (
     ALL_TICKERS_SQL,
     DAY_TICKERS_SQL,
     PRICE_DAY_STORED_SQL,

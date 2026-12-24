@@ -13,8 +13,8 @@ from unittest import mock
 import mysql.connector
 import requests
 
-import ApeWisdom
-import collector_common
+from collectors import ApeWisdom
+from collectors import collector_common
 
 TOKEN = "123:secret-token"
 ENV = {"DB_PASSWORD": "pw", "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "42"}

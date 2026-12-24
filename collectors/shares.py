@@ -49,7 +49,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from dotenv import load_dotenv
 
-from collector_common import (
+from collectors.collector_common import (
     DB_RETRY_DELAYS,
     TICKER_MAX,
     close_quietly,
@@ -64,7 +64,7 @@ from collector_common import (
     short_reason,
     utc_now,
 )
-from market_sources import (
+from collectors.market_sources import (
     BERLIN,
     DeadlineReached,
     MassiveClient,

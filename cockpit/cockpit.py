@@ -9,12 +9,13 @@ Three functions, nothing else:
     export CSV.
 There is no SQL input, no shell, no file browser and no log viewer.
 
-It runs as its own service next to api.py (see cockpit@.service and the
-README), listens on 127.0.0.1 only and is published to the tailnet with
+It runs as its own service next to api.py (see cockpit@.service and
+docs/cockpit.md), listens on 127.0.0.1 only and is published to the tailnet with
 `tailscale serve`. The database is read with a separate SELECT-only account
 (RO_DB_USER / RO_DB_PASSWORD in .env, see cockpit_db.py).
 
-Start by hand:  venv/bin/python3 -m uvicorn cockpit:app --host 127.0.0.1 --port 8010
+Start by hand, from the project root:
+    venv/bin/python3 -m uvicorn cockpit.cockpit:app --host 127.0.0.1 --port 8010
 """
 
 from __future__ import annotations
@@ -30,12 +31,12 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-import cockpit_db as db
-import cockpit_jobs as jobs
-import cockpit_status as status
+from cockpit import cockpit_db as db
+from cockpit import cockpit_jobs as jobs
+from cockpit import cockpit_status as status
 
-PROJECT_DIR = Path(__file__).resolve().parent
-STATIC_DIR = PROJECT_DIR / "cockpit_static"
+PROJECT_DIR = Path(__file__).resolve().parent.parent  # the project root (cockpit/ is one level down)
+STATIC_DIR = Path(__file__).resolve().parent / "cockpit_static"
 
 CONFIG_KEYS = ("RO_DB_USER", "RO_DB_PASSWORD", "RO_DB_HOST", "RO_DB_PORT", "BACKUP_DIR")
 

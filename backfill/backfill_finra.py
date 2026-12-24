@@ -23,8 +23,8 @@ only. A stored key is never written again (rows of the nightly job stay as
 they are). Interrupt it (Ctrl-C) and start it
 again at any time.
 
-    python3 backfill_finra.py
-    python3 backfill_finra.py --from 2025-11-11 --to 2026-12-21
+    python3 -m backfill.backfill_finra
+    python3 -m backfill.backfill_finra --from 2025-11-11 --to 2026-12-21
 """
 
 import argparse
@@ -36,7 +36,7 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 
-from finra import (
+from collectors.finra import (
     SI_CDN_GRACE_DAYS,
     SI_INSERT_SQL,
     SI_TICKERS_SQL,
@@ -52,8 +52,8 @@ from finra import (
     short_volume_rows,
     trading_days,
 )
-from collector_common import insert_run, log, record_run, send_telegram_msg, short_reason, utc_now
-from market_sources import ALL_TICKERS_SQL, DAY_TICKERS_SQL, fetch_column, insert_new, parse_day, \
+from collectors.collector_common import insert_run, log, record_run, send_telegram_msg, short_reason, utc_now
+from collectors.market_sources import ALL_TICKERS_SQL, DAY_TICKERS_SQL, fetch_column, insert_new, parse_day, \
     wanted_tickers
 
 JOB = "backfill_finra"

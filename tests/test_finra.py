@@ -16,10 +16,10 @@ from unittest import mock
 
 import requests
 
-import backfill_finra
-import collector_common
-import finra
-from test_market_data import ENV, FakeDb, FakeHttp
+from backfill import backfill_finra
+from collectors import collector_common
+from collectors import finra
+from tests.test_market_data import ENV, FakeDb, FakeHttp
 
 D = date
 DAY = D(2026, 12, 22)       # a Tuesday: the last finished trading day of the run

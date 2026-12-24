@@ -2,17 +2,13 @@
 the backup card.
 
 No database: runs are given as dicts like the collector_run rows.
-Run with: python3 -m unittest test_cockpit_status
+Run with: python3 -m unittest tests.test_cockpit_status
 """
 
-import sys
 import unittest
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import cockpit_status as status  # noqa: E402
+from cockpit import cockpit_status as status
 
 BERLIN = status.BERLIN
 EXPECT = {e.job: e for e in status.EXPECTATIONS}

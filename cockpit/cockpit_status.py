@@ -1,7 +1,7 @@
 """Status overview of the Pi-Cockpit (cockpit.py): did the jobs run, and how
 is the Pi doing.
 
-The expected runs follow the crontab of the README (Berlin time). A run is
+The expected runs follow the crontab in docs/setup.md (Berlin time). A run is
 missing when the latest scheduled start whose grace period has passed has no
 collector_run row of that job starting after it. The grace period covers the
 job's own retries and waits (e.g. shares.py may run until 06:30). Jobs that

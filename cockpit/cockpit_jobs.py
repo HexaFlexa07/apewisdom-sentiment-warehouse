@@ -2,15 +2,16 @@
 like cron starts them.
 
 Only the jobs in JOBS can be started, each with its fixed arguments; a request
-carries nothing but the job's id. A job runs exactly like its crontab line:
-the same interpreter (the venv's python3 for the collectors, /usr/bin/python3
-for backup.py), the script's absolute path, the user's home directory as
-working directory and cron's minimal environment. Its output goes to a file in
-the run directory, which the app reads while the job runs.
+carries nothing but the job's id. A job runs exactly like its crontab line
+(docs/setup.md): the same interpreter (the venv's python3 for the collectors,
+/usr/bin/python3 for backup.py), the script started as a module
+(`python3 -m collectors.borrow --slot 1605`), the project root as working
+directory and cron's minimal environment. Its output goes to a file in the run
+directory, which the app reads while the job runs.
 
 A job is not started while it is already running, also when cron (or a
-terminal) started it: the process table is checked for the same script with
-the same fixed arguments (running_pids).
+terminal) started it: the process table is checked for the same script (as a
+module or by its file name) with the same fixed arguments (running_pids).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(__file__).resolve().parent.parent  # the project root (cockpit/ is one level down)
 
 KEEP_RUNS = 50
 RUN_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-z0-9_]+-[0-9a-f]{6}$")
@@ -37,7 +38,7 @@ RUN_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-z0-9_]+-[0-9a-f]{6}$")
 class Job:
     id: str
     label: str
-    script: str
+    script: str  # path from the project root, e.g. "collectors/borrow.py"
     args: tuple = ()
     interpreter: str = "venv"  # "venv" (venv/bin/python3) or "system" (/usr/bin/python3)
     schedule: str = ""
@@ -45,32 +46,37 @@ class Job:
     # collector_run.job values the script writes (for the status page)
     log_jobs: tuple = ()
 
+    @property
+    def module(self):
+        """The module name the job is started as: collectors/borrow.py -> collectors.borrow."""
+        return self.script[:-len(".py")].replace("/", ".")
+
 
 JOBS = (
-    Job("apewisdom", "Collect ApeWisdom", "ApeWisdom.py",
+    Job("apewisdom", "Collect ApeWisdom", "collectors/ApeWisdom.py",
         schedule="daily 16:00 and 18:00",
         description="Reddit mentions of all tickers from apewisdom.io. If the day is "
                     "stored already, nothing is fetched.",
         log_jobs=("apewisdom",)),
-    Job("borrow_1605", "Borrow data (slot 16:05)", "borrow.py", ("--slot", "1605"),
+    Job("borrow_1605", "Borrow data (slot 16:05)", "collectors/borrow.py", ("--slot", "1605"),
         schedule="daily 16:05",
         description="IBKR borrow fee and shares available, slot 1605. A slot that is "
                     "stored already is not added to.",
         log_jobs=("borrow_1605",)),
-    Job("borrow_2145", "Borrow data (slot 21:45)", "borrow.py", ("--slot", "2145"),
+    Job("borrow_2145", "Borrow data (slot 21:45)", "collectors/borrow.py", ("--slot", "2145"),
         schedule="daily 21:45",
         description="IBKR borrow fee and shares available, slot 2145.",
         log_jobs=("borrow_2145",)),
-    Job("finra", "FINRA short data", "finra.py",
+    Job("finra", "FINRA short data", "collectors/finra.py",
         schedule="daily 02:20",
         description="Short volume of the last US trading day and new short interest figures.",
         log_jobs=("finra",)),
-    Job("market_data", "Prices & EDGAR", "market_data.py",
+    Job("market_data", "Prices & EDGAR", "collectors/market_data.py",
         schedule="daily 02:30",
         description="Day prices, splits and dividends (Massive) and share counts from "
                     "SEC EDGAR filings.",
         log_jobs=("prices", "edgar")),
-    Job("shares", "Share counts (rotation)", "shares.py",
+    Job("shares", "Share counts (rotation)", "collectors/shares.py",
         schedule="daily 02:40",
         description="Share count and market cap from Massive, in the rotation. "
                     "Can run for up to 4 hours.",
@@ -122,14 +128,15 @@ class Paths:
             venv_python=PROJECT_DIR / "venv/bin/python3",
             system_python=Path("/usr/bin/python3"),
             run_dir=PROJECT_DIR / "cockpit_runs",
-            work_dir=Path.home(),
+            work_dir=PROJECT_DIR,
         )
 
 
 def command(job, paths):
-    """The argv of the job, as in its crontab line."""
+    """The argv of the job, as in its crontab line; it runs with the project
+    root as working directory, where `-m` finds the module."""
     python = paths.venv_python if job.interpreter == "venv" else paths.system_python
-    return [str(python), str(paths.project_dir / job.script), *job.args]
+    return [str(python), "-m", job.module, *job.args]
 
 
 def cron_environment(base=None):
@@ -176,12 +183,20 @@ def contains_sequence(items, sequence):
 def matches(job, argv):
     """True if argv is a Python process running the job's script with the
     job's fixed arguments (by whatever interpreter and path: cron, the app or
-    a terminal)."""
+    a terminal), started as a module (`-m collectors.borrow`) or by its file
+    name (`.../borrow.py`)."""
     # Case-insensitive: macOS framework builds show up as .../MacOS/Python.
     if len(argv) < 2 or not os.path.basename(argv[0]).lower().startswith("python"):
         return False
+    script_name = os.path.basename(job.script)
     for i, arg in enumerate(argv[1:], start=1):
-        if os.path.basename(arg) == job.script:
+        if arg == "-m" and i + 1 < len(argv):
+            return argv[i + 1] == job.module and contains_sequence(
+                normalize_args(argv[i + 2:]), job.args)
+        if arg.startswith("-m") and len(arg) > 2:  # -mcollectors.borrow
+            return arg[2:] == job.module and contains_sequence(
+                normalize_args(argv[i + 1:]), job.args)
+        if os.path.basename(arg) == script_name:
             return contains_sequence(normalize_args(argv[i + 1:]), job.args)
     return False
 

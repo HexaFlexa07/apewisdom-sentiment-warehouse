@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 import mysql.connector
 import requests
 
-from collector_common import DUPLICATE_KEY_ERRNO, HTTP_TIMEOUT, TICKER_MAX, log, retry
+from collectors.collector_common import DUPLICATE_KEY_ERRNO, HTTP_TIMEOUT, TICKER_MAX, log, retry
 
 NEW_YORK = ZoneInfo("America/New_York")
 BERLIN = ZoneInfo("Europe/Berlin")

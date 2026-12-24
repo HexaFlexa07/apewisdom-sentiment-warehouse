@@ -1,18 +1,14 @@
 """Tests for cockpit_db.py: read-only query building and the read-only account check.
 
 No database: the schema is built from rows as information_schema returns them.
-Run with: python3 -m unittest test_cockpit_db
+Run with: python3 -m unittest tests.test_cockpit_db
 """
 
-import sys
 import unittest
 from datetime import date, datetime
 from decimal import Decimal
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import cockpit_db as db  # noqa: E402
+from cockpit import cockpit_db as db
 
 COLUMNS = [
     ("apewisdom_daily", "Date", "date"),

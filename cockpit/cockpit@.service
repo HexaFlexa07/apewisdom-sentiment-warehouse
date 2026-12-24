@@ -1,7 +1,7 @@
-# systemd template unit of the Pi-Cockpit web app (cockpit.py), see the
-# README's "Pi-Cockpit" section. The instance name is the user whose crontab
+# systemd template unit of the Pi-Cockpit web app (cockpit/cockpit.py), see
+# docs/cockpit.md. The instance name is the user whose crontab
 # runs the collectors; the project is expected in that user's ~/project:
-#   sudo cp cockpit@.service /etc/systemd/system/
+#   sudo cp cockpit/cockpit@.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now cockpit@<user>
 # If the project lives elsewhere, adjust WorkingDirectory and ExecStart.
 [Unit]
@@ -14,7 +14,7 @@ Wants=network-online.target
 User=%i
 WorkingDirectory=/home/%i/project
 # Only on 127.0.0.1: the tailnet reaches it through `tailscale serve`.
-ExecStart=/home/%i/project/venv/bin/python3 -m uvicorn cockpit:app --host 127.0.0.1 --port 8010
+ExecStart=/home/%i/project/venv/bin/python3 -m uvicorn cockpit.cockpit:app --host 127.0.0.1 --port 8010
 Restart=on-failure
 RestartSec=5
 # A job started from the app (e.g. a backup) keeps running when the app is

@@ -1,18 +1,14 @@
 """Tests for cockpit.py: only the cockpit's own page may start a job.
 
 No server, database or job: the check is called with fake requests.
-Run with: python3 -m unittest test_cockpit_app
+Run with: python3 -m unittest tests.test_cockpit_app
 """
 
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fastapi import HTTPException
 
-from fastapi import HTTPException  # noqa: E402
-
-import cockpit  # noqa: E402
+from cockpit import cockpit
 
 
 class FakeRequest:

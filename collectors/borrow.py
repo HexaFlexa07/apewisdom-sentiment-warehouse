@@ -7,8 +7,8 @@ file (HTTPS, with an FTP fallback), checks that it is complete and stores one
 row per ticker collected today in apewisdom_daily, plus the benchmarks SPY and
 IWM, in borrow_snapshot for the given slot:
 
-    python3 borrow.py --slot 1605   # 16:05 Berlin, with the mention snapshot
-    python3 borrow.py --slot 2145   # 21:45 Berlin, shortly before the US close
+    python3 -m collectors.borrow --slot 1605   # 16:05 Berlin, with the mention snapshot
+    python3 -m collectors.borrow --slot 2145   # 21:45 Berlin, shortly before the US close
 
 With no tickers stored for today yet, the run waits up to 30 minutes while
 the day's collector run may still be retrying; if the collection failed, only
@@ -39,7 +39,7 @@ import mysql.connector
 import requests
 from dotenv import load_dotenv
 
-from collector_common import (
+from collectors.collector_common import (
     DB_RETRY_DELAYS,
     DUPLICATE_KEY_ERRNO,
     HTTP_TIMEOUT,

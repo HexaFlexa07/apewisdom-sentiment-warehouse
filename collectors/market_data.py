@@ -25,8 +25,8 @@ Rows are written with plain INSERTs and never updated; a stored key is
 skipped. Telegram only for failed or partial jobs; the exit status is non-zero
 when a job failed.
 
-    python3 market_data.py                     # the newest US day (cron)
-    python3 market_data.py --date 2026-12-18   # catch up a missed day by hand
+    python3 -m collectors.market_data                     # the newest US day (cron)
+    python3 -m collectors.market_data --date 2026-12-18   # catch up a missed day by hand
 """
 
 import argparse
@@ -38,7 +38,7 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 
-from collector_common import (
+from collectors.collector_common import (
     DB_RETRY_DELAYS,
     close_quietly,
     connect_db,
@@ -52,7 +52,7 @@ from collector_common import (
     short_reason,
     utc_now,
 )
-from market_sources import (
+from collectors.market_sources import (
     ALL_TICKERS_SQL,
     DAY_TICKERS_SQL,
     EDGAR_INSERT_SQL,

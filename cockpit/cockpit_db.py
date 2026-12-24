@@ -1,8 +1,7 @@
 """Read-only database access for the Pi-Cockpit (cockpit.py).
 
 Everything the cockpit reads goes through a separate MariaDB account that may
-only SELECT (RO_DB_USER / RO_DB_PASSWORD in .env, see the README's Pi-Cockpit
-section). Three layers keep the browser from writing:
+only SELECT (RO_DB_USER / RO_DB_PASSWORD in .env, see docs/cockpit.md). Three layers keep the browser from writing:
 
 1. the account itself: connect() refuses an account whose grants allow more
    than SELECT (allowed_grants), so a misconfigured RO_DB_USER=root fails
@@ -22,7 +21,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 DB_NAME = "apewisdom_database"
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(__file__).resolve().parent.parent  # the project root (cockpit/ is one level down)
 
 PAGE_SIZE_DEFAULT = 50
 PAGE_SIZE_MAX = 500

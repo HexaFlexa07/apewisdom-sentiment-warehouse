@@ -14,11 +14,11 @@ from datetime import date, timedelta
 from decimal import Decimal
 from unittest import mock
 
-import backfill_mcap
-import backfill_prices
-import collector_common
-import market_sources
-from test_market_data import (ENV, FakeDb, FakeHttp, FakePacer, FakeResponse, bar,
+from backfill import backfill_mcap
+from backfill import backfill_prices
+from collectors import collector_common
+from collectors import market_sources
+from tests.test_market_data import (ENV, FakeDb, FakeHttp, FakePacer, FakeResponse, bar,
                              companyfacts)
 
 D = date

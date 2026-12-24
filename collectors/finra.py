@@ -36,9 +36,10 @@ days after it was due is reported. Rows are written with plain INSERTs and
 never updated; a stored key is skipped. Telegram only for failed or partial
 runs; the exit status is non-zero when the run failed.
 
-    python3 finra.py   # the last finished US trading day (cron)
+    python3 -m collectors.finra   # the last finished US trading day (cron)
 
-A single missed day is fetched by hand with backfill_finra.py --from D --to D.
+A single missed day is fetched by hand with
+`python3 -m backfill.backfill_finra --from D --to D`.
 """
 
 import argparse
@@ -56,7 +57,7 @@ from functools import lru_cache
 import requests
 from dotenv import load_dotenv
 
-from collector_common import (
+from collectors.collector_common import (
     DB_RETRY_DELAYS,
     HTTP_TIMEOUT,
     USER_AGENT,
@@ -73,7 +74,7 @@ from collector_common import (
     short_reason,
     utc_now,
 )
-from market_sources import (
+from collectors.market_sources import (
     ALL_TICKERS_SQL,
     DAY_TICKERS_SQL,
     NEW_YORK,
