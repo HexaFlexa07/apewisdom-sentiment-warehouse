@@ -35,8 +35,6 @@ To be able to analyze these market dynamics over the long term, this project imp
 - "test_cockpit_db.py", "test_cockpit_jobs.py", "test_cockpit_status.py", "test_cockpit_app.py": Unit tests for the Pi-Cockpit's read-only query building and account check, the job allowlist and the refusal to start a running job, the status logic and the same-origin check for job starts (no database, network or real job needed).
 - "backup.py": The nightly database backup with rotation and a Telegram off-site copy (see [Backup](#backup)).
 - "test_backup.py": Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
-- "migrate_to_english.py": One-time, in-place upgrade of an existing database from the former German table, column and value names to the English ones (see [Upgrading from the German names](#upgrading-from-the-german-names)); "test_migrate_to_english.py" tests its planning and checks without a database.
-- "docs/name-mapping.md": The complete list of old (German) and new (English) names of tables, columns, stored values and scripts.
 - "schema.sql": The database blueprint containing the relational table structure (tables `apewisdom_daily`, `collector_run`, `borrow_snapshot`, the market data tables and the FINRA tables, see [Database Tables](#database-tables)).
 - "Grafana_Dashboard.json": The blueprint for the Grafana visualization layer.
 - "requirements.txt": A list of all Python dependencies required to run the project.
@@ -67,7 +65,7 @@ CREATE DATABASE apewisdom_database;
 ```bash
 mysql -u your_username -p apewisdom_database < schema.sql
 ```
-The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. An installation that still uses the former German table names is upgraded with `migrate_to_english.py` first (see [Upgrading from the German names](#upgrading-from-the-german-names)); importing `schema.sql` before that would add empty tables next to the old ones. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables that are missing (`collector_run`, `borrow_snapshot`, for the market data `price_daily`, `corporate_action`, `shares_snapshot`, `edgar_shares`, `ticker_cik` and `mcap_reconstructed`, and for the FINRA short data `finra_short_volume` and `finra_short_interest`).
+The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables that are missing (`collector_run`, `borrow_snapshot`, for the market data `price_daily`, `corporate_action`, `shares_snapshot`, `edgar_shares`, `ticker_cik` and `mcap_reconstructed`, and for the FINRA short data `finra_short_volume` and `finra_short_interest`).
 
 Recommended: instead of `root`, use a dedicated database user with only the privileges the scripts need (all collectors, the market data jobs, the FINRA job and the backfills need only `SELECT` and `INSERT` on all tables, never `UPDATE` or `DELETE`; the FastAPI backend and Grafana only `SELECT`), for example:
 ```sql
@@ -78,7 +76,7 @@ GRANT SELECT, INSERT ON apewisdom_database.* TO 'apewisdom'@'localhost';
 
 ### Database Tables
 - `apewisdom_daily`: one row per ticker per day (primary key `Date`, `Ticker`) with rank, name, mentions, upvotes, and rank and mentions 24 hours earlier. Until the all-pages collector was introduced only the top 100 were stored; since then every ticker of the all-stocks list is. The historic top-100 view of any day is ``WHERE `Rank` <= 100`` (the backticks are needed on MySQL 8, where `RANK` is a reserved word; MariaDB also accepts it without them). The first `apewisdom` entry in `collector_run` marks the first day with all pages.
-- `collector_run`: one row per run of a collector job (`apewisdom`, `borrow_1605`, `borrow_2145`, `prices`, `edgar`, `shares`, `finra`, `backfill_prices`, `backfill_mcap`, `backfill_finra`), including failed and skipped runs: collection day (`collection_date`; for `prices`, `shares` and `finra` the US day, for `edgar` the EDGAR index day), UTC start and end, status (`ok`, `partial`, `failed`, `skipped`), the API's `count` and `pages`, pages fetched (`pages_ok`), rows written (`rows_written`), the source's own timestamp (`source_timestamp`, e.g. the IBKR file header) and a remark (`remark`; runs logged before the switch to English names keep their German remarks).
+- `collector_run`: one row per run of a collector job (`apewisdom`, `borrow_1605`, `borrow_2145`, `prices`, `edgar`, `shares`, `finra`, `backfill_prices`, `backfill_mcap`, `backfill_finra`), including failed and skipped runs: collection day (`collection_date`; for `prices`, `shares` and `finra` the US day, for `edgar` the EDGAR index day), UTC start and end, status (`ok`, `partial`, `failed`, `skipped`), the API's `count` and `pages`, pages fetched (`pages_ok`), rows written (`rows_written`), the source's own timestamp (`source_timestamp`, e.g. the IBKR file header) and a remark (`remark`).
 - `borrow_snapshot`: one row per ticker, day and slot (primary key `Date`, `Ticker`, `slot`) from the Interactive Brokers short-stock file: file time in New York time (`file_time_et`), whether IBKR lists the ticker (`in_file`; 0 means not borrowable or not listed there), shares available (`available`; IBKR caps the figure at `>10000000`, stored as 10000000 with `available_capped` = 1), borrow fee and rebate in % p.a. (`fee_pct`, `rebate_pct`; `NA` is stored as NULL), the IBKR contract id and the UTC download time.
 - `price_daily`: unadjusted day prices (open, high, low, close, volume, VWAP, number of trades) per US trading day and ticker (primary key `Date`, `Ticker`, `source`), for the tickers collected that day plus SPY and IWM, in the ApeWisdom spelling (`BRK.B`). `source` is `massive` for the nightly job and `massive_backfill` for the backfill; `reconstructed` is 1 for rows fetched after the evening of the trading day (backfill, or a manual catch-up run). A backfilled row never replaces a live one: both can exist for the same day.
 - `corporate_action`: splits (`split_from` old shares become `split_to` new ones, on the execution date `effective_date`) and cash dividends (`amount` per share in `currency`, on the ex-date `effective_date`; `kind` is `split` or `dividend`) of every ticker ever collected, with the same `source` / `reconstructed` marks. Several dividends of a ticker on the same ex-date in one currency are summed.
@@ -139,56 +137,6 @@ Optionally, add a later fallback run (here at 6PM). Since the script exits witho
 ```text
 0 18 * * * /<your_project_path>/venv/bin/python3 /<your_project_path>/ApeWisdom.py >> /<your_project_path>/cron.log 2>&1
 ```
-
-## Upgrading from the German names
-Until December 2026 the tables, columns, stored values and several scripts had German names (for example `daten_sammlung`, `sammel_lauf`, `leihe.py`, status `teilweise`). [docs/name-mapping.md](docs/name-mapping.md) lists every old and new name. An existing installation is upgraded in place: `migrate_to_english.py` renames the tables (`RENAME TABLE`) and columns (`ALTER TABLE ... RENAME COLUMN`) and maps the stored status, job, kind and method values (`UPDATE`); no data is copied, dropped or reloaded, and the remarks of runs logged before keep their German text. It needs MariaDB 10.5.2 or later (or MySQL 8). It compares the row count of every table before and after, can be run again safely (a second run reports "Nothing to do") and refuses, before it changes anything, when the database is in a state it does not expect.
-
-Deploy checklist, on the Pi as the user whose crontab runs the jobs, in the project folder (the project folder is now `~/project`; step 3 moves an installation from `~/projekt`):
-1. Stop everything that uses the database: comment out the project's lines with `crontab -e` (first save a copy with `crontab -l > ~/crontab-before-english-names.txt`), then stop the Pi-Cockpit, the FastAPI backend and Grafana, and make sure no job is still running:
-   ```bash
-   sudo systemctl stop cockpit@<user>
-   pkill -f "uvicorn api:app"      # or stop the service that runs start_api.sh
-   sudo systemctl stop grafana-server
-   pgrep -af "ApeWisdom.py|leihe.py|marktdaten.py|aktien.py|finra.py|backfill_|backup.py"   # must print nothing
-   ```
-2. Back up the database to a file that the backup rotation never deletes, and check it ends with `-- Dump completed`:
-   ```bash
-   mysqldump --single-transaction apewisdom_database | gzip > ~/backup/before-english-names.sql.gz
-   gunzip -c ~/backup/before-english-names.sql.gz | tail -n 1
-   ```
-3. Move the project folder, update the code and recreate the venv (a moved venv keeps the old folder in the first line of its scripts, so it is built again):
-   ```bash
-   mv ~/projekt ~/project
-   cd ~/project
-   git pull
-   rm -rf venv
-   python3 -m venv venv
-   venv/bin/pip install -r requirements.txt
-   ```
-4. Migrate (first show the plan, then run it; it prints the row counts before and after, all must say `ok`):
-   ```bash
-   sudo python3 migrate_to_english.py --dry-run
-   sudo python3 migrate_to_english.py
-   sudo python3 migrate_to_english.py      # check: "Nothing to do"
-   ```
-   `sudo` lets the `mariadb` client log in as the database's root through the unix socket; the collectors' own account may only `SELECT` and `INSERT`.
-5. Swap the crontab entries: in `crontab -e`, uncomment the lines, change the folder in every path to `~/project` (for example `/home/<user>/project/venv/bin/python3 /home/<user>/project/ApeWisdom.py >> /home/<user>/project/cron.log`, also in the backup line) and replace the old script names, `leihe.py` with `borrow.py` (both slots), `marktdaten.py` with `market_data.py` and `aktien.py` with `shares.py`, so they read as in [Automation](#4-automation-cronjob) (`ApeWisdom.py`, `finra.py` and `backup.py` keep their names).
-6. Point the system services to the new folder: if the FastAPI backend runs as a service, change the path to `start_api.sh` (and its `WorkingDirectory`, if set) in its unit file with `sudo systemctl edit --full <its name>`. Then install the new `cockpit@.service`, which expects `~/project`:
-   ```bash
-   sudo cp cockpit@.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   ```
-7. Restart the services. The Pi-Cockpit now keeps the output of jobs started from it in `cockpit_runs/`; the old `cockpit_laeufe/` folder is no longer read and can be deleted.
-   ```bash
-   sudo systemctl start cockpit@<user>
-   ./start_api.sh &                 # or start its service
-   sudo systemctl start grafana-server
-   rm -rf cockpit_laeufe
-   ```
-8. Re-import the Grafana dashboard: in Grafana, Dashboards > New > Import, upload `Grafana_Dashboard.json` and overwrite the existing "ApeWisdom" dashboard (its queries now read `apewisdom_daily`). Panels or queries of your own that use the old names must be changed by hand, see [docs/name-mapping.md](docs/name-mapping.md).
-9. Check: the Pi-Cockpit's status page shows the last runs of every job (the history carries over under the new job names), and `curl -s "http://localhost:8000/ticker/GME/range"` answers.
-
-If something goes wrong, restore the backup into an emptied database (`sudo mariadb -e 'DROP DATABASE apewisdom_database; CREATE DATABASE apewisdom_database'`, then `gunzip -c ~/backup/before-english-names.sql.gz | sudo mariadb apewisdom_database`), go back to the previous version of the code (`git checkout` the commit before), move the folder back (`mv ~/project ~/projekt`) and recreate its venv as in step 3, reinstall that version's `cockpit@.service` as in step 6, undo the change to the FastAPI unit and put the saved crontab back (`crontab ~/crontab-before-english-names.txt`).
 
 ## How to Run
 Manually running the data collector (safe at any time: if today's data is already stored, nothing is fetched or changed):
@@ -329,7 +277,7 @@ Optional: `RO_DB_HOST` and `RO_DB_PORT` (default `localhost`, 3306). The cockpit
 
 ### Deploying the Pi-Cockpit on the Pi
 The app needs no new packages (FastAPI, uvicorn, PyMySQL and python-dotenv are in `requirements.txt` already) and runs as its own service next to `api.py` (port 8000) and Grafana (port 3000), which stay as they are.
-1. Update the project folder (e.g. `git pull` in `~/project`, the folder name the unit file expects; an installation in the former folder is moved as in [Upgrading from the German names](#upgrading-from-the-german-names)) and create the read-only account and the `.env` entries above.
+1. Update the project folder (e.g. `git pull` in `~/project`, the folder name the unit file expects) and create the read-only account and the `.env` entries above.
 2. Install and start the service. `cockpit@.service` is a template: the part after `@` is the user whose crontab runs the jobs (the app and the jobs it starts run as this user), and the project is expected in that user's `~/project` (if it lives elsewhere, adjust `WorkingDirectory` and `ExecStart` in the copied file). Replace `<user>` with that user name (`whoami` as that user prints it):
    ```bash
    sudo cp cockpit@.service /etc/systemd/system/
