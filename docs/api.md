@@ -24,4 +24,3 @@ The JSON field names are the table's column names (`Date`, `Rank`, `Ticker`, `Na
 ## Interactive Swagger UI
 FastAPI automatically generates a live documentation and testing interface. You can access it in your browser at:
 http://<your_raspberry_pi_ip>:8000/docs
-

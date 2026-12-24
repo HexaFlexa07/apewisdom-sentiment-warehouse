@@ -65,4 +65,3 @@ The run writes one `collector_run` row (job `finra`, `collection_date` = the tra
 ```bash
 python3 -m backfill.backfill_finra --from 2026-12-18 --to 2026-12-18
 ```
-
