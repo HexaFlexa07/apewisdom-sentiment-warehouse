@@ -329,7 +329,7 @@ def main(argv=None, sleep=time.sleep):
     try:
         last = args.last or db_call(lambda c: fetch_column(c, MAX_PRICE_DAY_SQL), sleep)[0]
         if last is None:
-            raise ValueError("price_daily is empty: run backfill_prices.py first")
+            raise ValueError("price_daily is empty: run python3 -m backfill.backfill_prices first")
         run["collection_date"] = last
         fetched, facts, failed = fetch_edgar(SecClient(sleep=sleep), sleep, us_market_day())
         notes = [f"EDGAR: {fetched} CIKs fetched, {facts} facts"]

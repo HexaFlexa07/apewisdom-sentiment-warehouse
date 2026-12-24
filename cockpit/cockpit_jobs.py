@@ -115,7 +115,6 @@ def get_job(job_id):
 
 @dataclass(frozen=True)
 class Paths:
-    project_dir: Path
     venv_python: Path
     system_python: Path
     run_dir: Path
@@ -124,7 +123,6 @@ class Paths:
     @classmethod
     def default(cls):
         return cls(
-            project_dir=PROJECT_DIR,
             venv_python=PROJECT_DIR / "venv/bin/python3",
             system_python=Path("/usr/bin/python3"),
             run_dir=PROJECT_DIR / "cockpit_runs",
@@ -193,9 +191,6 @@ def matches(job, argv):
         if arg == "-m" and i + 1 < len(argv):
             return argv[i + 1] == job.module and contains_sequence(
                 normalize_args(argv[i + 2:]), job.args)
-        if arg.startswith("-m") and len(arg) > 2:  # -mcollectors.borrow
-            return arg[2:] == job.module and contains_sequence(
-                normalize_args(argv[i + 1:]), job.args)
         if os.path.basename(arg) == script_name:
             return contains_sequence(normalize_args(argv[i + 1:]), job.args)
     return False

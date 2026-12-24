@@ -18,7 +18,7 @@ PROJECT = Path("/home/<user>/project")
 
 
 def paths(run_dir):
-    return jobs.Paths(project_dir=PROJECT, venv_python=PROJECT / "venv/bin/python3",
+    return jobs.Paths(venv_python=PROJECT / "venv/bin/python3",
                       system_python=Path("/usr/bin/python3"), run_dir=Path(run_dir),
                       work_dir=PROJECT)
 
@@ -85,7 +85,6 @@ class MatchTest(unittest.TestCase):
         apewisdom = jobs.get_job("apewisdom")
         for argv in (["/home/<user>/project/venv/bin/python3", "-m", "collectors.ApeWisdom"],
                      ["python3", "-u", "-m", "collectors.ApeWisdom"],
-                     ["python3", "-mcollectors.ApeWisdom"],
                      ["/home/<user>/project/venv/bin/python3",
                       "/home/<user>/project/collectors/ApeWisdom.py"],
                      ["python3", "ApeWisdom.py"],

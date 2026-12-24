@@ -400,7 +400,7 @@ def ro_settings(config):
     user = (config.get("RO_DB_USER") or "").strip()
     if not user:
         raise ConfigError("RO_DB_USER is not set in .env: the cockpit reads the database "
-                          "only with its own read-only account (see the README).")
+                          "only with its own read-only account (see docs/cockpit.md).")
     try:
         port = int(config.get("RO_DB_PORT") or 3306)
     except ValueError:
@@ -431,7 +431,7 @@ def connect(config, statement_seconds=STATEMENT_SECONDS, cursorclass=None):
                 raise NotReadOnlyError(
                     f"The account '{settings['user']}' may do more than read "
                     f"({', '.join(sorted(extra))}). The cockpit needs an account with "
-                    "SELECT only (see the README).")
+                    "SELECT only (see docs/cockpit.md).")
             cur.execute("SET SESSION TRANSACTION READ ONLY")
             try:
                 # MariaDB only; MySQL has no such variable (ignored there).
