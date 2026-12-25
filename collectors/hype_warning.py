@@ -31,9 +31,10 @@ skipped run. One run:
 
 Every sent message is recorded in hype_warning_message, so a second run on the
 same day sends nothing twice. The run is logged to collector_run (job
-hype_warning); a message that could not be sent, or a list that could not be
-built because the collection is missing, makes the run 'partial' and the exit
-status 1, and a later run of the same day tries again.
+hype_warning); a message that could not be sent or recorded, or a list that
+could not be built because the collection is missing, makes the run 'partial'
+and the exit status 1, and a later run of the same day tries again (a message
+that was sent but not recorded is then sent a second time).
 
     python3 -m collectors.hype_warning
 """
@@ -847,9 +848,10 @@ def build_list(today, sleep, notes):
 
 
 def send_and_record(kind, ref_date, text, sleep):
-    """Send the message and record it; False when Telegram did not take it."""
+    """Send the message and record it; returns None, or what went wrong:
+    'not sent' or 'sent but not recorded'."""
     if not send_telegram_msg(text, sleep):
-        return False
+        return "not sent"
     sent = utc_now()
     try:
         db_call(lambda c: c.execute(MESSAGE_INSERT_SQL, (kind, ref_date, sent, text)),
@@ -857,7 +859,8 @@ def send_and_record(kind, ref_date, text, sleep):
     except Exception as exc:
         # Sent but not recorded: the next run may send it again.
         log(f"{kind} message of {ref_date} sent but not recorded: {short_reason(exc)}")
-    return True
+        return "sent but not recorded"
+    return None
 
 
 def send_daily(today, warnings, sleep, notes, problems):
@@ -867,11 +870,12 @@ def send_daily(today, warnings, sleep, notes, problems):
     messages = db_call(lambda c: fetch(c, MESSAGES_SQL, ("daily",)), sleep, "Database read")
     if today in {ref_date for ref_date, _ in messages}:
         return 0
-    if send_and_record("daily", today, daily_message(today, warnings), sleep):
-        notes.append(f"list of {today} sent")
-        return 1
-    problems.append(f"list of {today} not sent")
-    return 0
+    problem = send_and_record("daily", today, daily_message(today, warnings), sleep)
+    if problem:
+        problems.append(f"list of {today} {problem}")
+        return 0
+    notes.append(f"list of {today} sent")
+    return 1
 
 
 def send_monthly(today, sleep, notes, problems):
@@ -905,11 +909,12 @@ def send_monthly(today, sleep, notes, problems):
     if text is None:
         notes.append(f"no warning finished in {month_first:%Y-%m}")
         return 0
-    if send_and_record("monthly", ref, text, sleep):
-        notes.append(f"check of {month_first:%Y-%m} sent")
-        return 1
-    problems.append(f"check of {month_first:%Y-%m} not sent")
-    return 0
+    problem = send_and_record("monthly", ref, text, sleep)
+    if problem:
+        problems.append(f"check of {month_first:%Y-%m} {problem}")
+        return 0
+    notes.append(f"check of {month_first:%Y-%m} sent")
+    return 1
 
 
 # --------------------------------------------------------------------------

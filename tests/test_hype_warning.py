@@ -63,6 +63,7 @@ class FakeDb:
         self.splits = []       # (Ticker, effective_date, split_from, split_to), of any source
         self.borrow = []       # (Date, Ticker, in_file, available, capped, fee)
         self.tables = {"hype_warning": {}, "hype_warning_eval": {}, "hype_warning_message": {}}
+        self.unrecordable = set()     # message kinds whose INSERT loses the connection
         self.handlers = {}
         h = self.handlers
         h[norm(hw.TOP_SQL)] = lambda p, ins: sorted(
@@ -172,6 +173,8 @@ class FakeCursor:
             return
         if sql.startswith("INSERT INTO "):
             table = sql.split()[2]
+            if table == "hype_warning_message" and params[0] in db.unrecordable:
+                raise mysql.connector.errors.OperationalError(msg="Lost connection", errno=2013)
             key = tuple(params[i] for i in self.KEYS[table])
             if key in db.tables[table] or any(t == table and k == key
                                               for t, k, _ in self.conn.pending):
@@ -590,6 +593,30 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.run_main(utc(2026, 12, 28, 17, 15)), 0)
         self.post.assert_called_once()
         self.assertEqual(len(self.db.messages()), 1)
+
+    def test_daily_message_sent_but_not_recorded_is_partial(self):
+        self.db.unrecordable = {"daily"}
+        self.assertEqual(self.run_main(), 1)
+        self.post.assert_called_once()
+        self.assertEqual(self.db.messages(), [])
+        self.assertEqual(self.runs()[-1]["status"], "partial")
+        self.assertIn("list of 2026-12-28 sent but not recorded", self.runs()[-1]["remark"])
+
+    def test_monthly_message_sent_but_not_recorded_is_partial(self):
+        jan4 = date(2027, 1, 4)
+        entry = date(2026, 11, 30)
+        self.db.add_warning(entry, "OLDA")
+        for d in hw.trading_days(entry, date(2026, 12, 31)):
+            self.db.prices += [("IWM", d, "massive_backfill", Decimal("200")),
+                               ("OLDA", d, "massive", Decimal("10"))]
+        self.seed(jan4)
+        self.db.unrecordable = {"monthly"}
+        self.assertEqual(self.run_main(utc(2027, 1, 4, 15, 15)), 1)
+        self.assertEqual(len(self.monthly_texts()), 1)
+        self.assertEqual({(m["kind"], m["ref_date"]) for m in self.db.messages()},
+                         {("daily", entry), ("daily", jan4)})
+        self.assertEqual(self.runs()[-1]["status"], "partial")
+        self.assertIn("check of 2026-12 sent but not recorded", self.runs()[-1]["remark"])
 
     def test_unsent_list_of_an_earlier_day_is_not_sent_and_its_stocks_stay_new(self):
         self.db.add_warning(PREV, "OLDX", sent=False)
