@@ -32,7 +32,7 @@ Prices, corporate actions and share counts for the collected tickers come from M
 
 ### Nightly prices: market_data.py (02:30)
 The trading day is taken from New York time: at 02:30 Berlin it is 20:30 (in the weeks of the daylight-saving offset 21:30) in New York, after Massive's day data is out (20:15 New York time), so the run gets the US day just ended; a run before 20:15 New York time gets the day before.
-1. `prices`: Massive Grouped Daily of that day (all US tickers in one call, unadjusted with `adjusted=false`, OTC included) is filtered to the tickers stored in `apewisdom_daily` for the same day (the 16:00 Berlin collection is 10:00 in New York that trading day) plus SPY and IWM, and stored in `price_daily`. Share classes are matched across spellings (`BRK.B`, `BRK-B`) and stored in the ApeWisdom spelling. Splits and dividends of the last 7 days (late announcements are caught; stored ones are skipped) for every ticker ever collected go into `corporate_action`. An empty Grouped Daily (weekend, holiday) is logged as `skipped`, not as an error; on a weekday it is asked again after 5 and 10 minutes first. A day that is stored already is not fetched again.
+1. `prices`: Massive Grouped Daily of that day (all US tickers in one call, unadjusted with `adjusted=false`, OTC included) is filtered to the tickers stored in `apewisdom_daily` for the same day (the 16:00 Berlin collection is 10:00 in New York that trading day) plus SPY and IWM and the tickers of [hype warnings](#the-check-after-20-trading-days-and-the-monthly-message) whose check is still open, and stored in `price_daily`. Share classes are matched across spellings (`BRK.B`, `BRK-B`) and stored in the ApeWisdom spelling. Splits and dividends of the last 7 days (late announcements are caught; stored ones are skipped) for every ticker ever collected go into `corporate_action`. An empty Grouped Daily (weekend, holiday) is logged as `skipped`, not as an error; on a weekday it is asked again after 5 and 10 minutes first. A day that is stored already is not fetched again.
 2. `edgar`: SEC's daily filing index of the previous days is read; for every collected ticker whose company (CIK, from SEC's ticker list in `ticker_cik`) filed a 10-Q, 10-K, 20-F or 40-F (or an amendment), the share counts of its XBRL companyfacts go into `edgar_shares` with their filing date. The job writes one `collector_run` row per EDGAR index day it handles (these rows mark the day as done) and none when no index day is due; a weekday whose index is not published yet is tried again on the next run (up to 3 days, then it counts as a holiday). Missed days of the last week are caught up.
 
 Telegram messages are sent only for a failed or partial job; the exit status is non-zero when a job failed. A missed day can be fetched by hand later, from the project root (its rows are then marked `reconstructed` = 1):
@@ -65,3 +65,60 @@ The run writes one `collector_run` row (job `finra`, `collection_date` = the tra
 ```bash
 python3 -m backfill.backfill_finra --from 2026-12-18 --to 2026-12-18
 ```
+
+## Hype Warning
+"collectors/hype_warning.py" sends a short Telegram warning about Reddit-hyped very small stocks, through the same bot that sends the backups. An earlier evaluation of the collected data (November 2025 to December 2026) found that stocks in the Reddit top 100 with a market cap below $300M trailed comparable stocks without Reddit hype over the next 20 trading days: by about 22 percentage points below $50M and by about 10 from $50M to $300M (comparison with a matched control group of the same size, volatility and run-up; there was no such effect above $300M). The message is a warning before buying, not a trading tip: single stocks can still rise sharply, and most of these stocks cannot be borrowed for a short sale.
+
+Example:
+```text
+⚠️ Reddit hype warning 2026-12-28
+These stocks from the Reddit top 100 are statistically likely to underperform over the next 20 trading days:
+
+Market cap below $50M (in the past about 22 percentage points behind similar stocks without Reddit hype)
+🆕 RSPL Reverse Split Ltd ($15M) · borrowable, 0.8 % p.a.
+🆕 TINY Tiny Corp ($20M) · borrowable, 12.8 % p.a.
+
+Market cap $50M to $300M (in the past about 10 percentage points behind similar stocks without Reddit hype)
+MIDC Mid & Co ($100M) · not borrowable
+
+Shortable at IBKR now: RSPL (0.8 % p.a.), TINY (12.8 % p.a.)
+🆕 = new (in no warning of the last 20 trading days). Single stocks can still rise sharply. A warning before buying, not a recommendation to trade.
+```
+
+### The daily list (16:15, again at 18:15)
+On every US trading day (NYSE calendar, the same one the FINRA job uses) the run builds the day's list once and stores it in `hype_warning`:
+1. **Universe**, as in the evaluation: today's top 100 of `apewisdom_daily` (``Rank`` <= 100), without ETFs and funds (the evaluation's name pattern `ETF|Trust|Fund|iShares|SPDR|Vanguard|ProShares|Direxion|Invesco|Global X|BlackRock|Index`, its fixed list SPY, QQQ, VOO, VTI, VT, TQQQ, SQQQ, and Massive ticker types ETF, ETN, ETV, ETS, FUND) and without word-like tickers whose mentions are mostly not about the stock (its `JARGON` list and every ticker of 1 or 2 letters, except its `WHITELIST`; both lists are copied at the top of the script).
+2. **Market cap, point-in-time**: only data stored before the run is used. It is the newest known share count times the newest unadjusted close before today (`price_daily`, at most 5 trading days old; normally yesterday's close, like the evaluation, which took all size figures from the close of the day before):
+   - share count: the newest `shares_snapshot` count (Massive, as of its `Date`) or the newest SEC EDGAR cover-page count of `edgar_shares` filed before today (as of its `period_end`), whichever is newer (EDGAR on a tie, as in the evaluation). EDGAR counts of foreign filers (20-F/40-F) are not used, and when both exist and differ by more than 2.5x (typically ADRs, where EDGAR counts ordinary shares) Massive's is used. Counts older than 400 days are not used.
+   - split-safe: the count is carried across the splits in `corporate_action` between its as-of date and the close's date, so a count from before a 1-for-10 reverse split is divided by 10. A Massive count is taken to include a split executed on its own `Date`.
+   - a ticker without a known share count or recent close (for example one collected for the first time today) is **left out, not guessed**; the run remark names it, and it joins on a later day once the nightly jobs have its data. Results below $1M are taken as data errors.
+3. **Groups**: below $50M (`nano`) and $50M to below $300M (`micro`).
+4. **New**: a ticker that was in no list sent on the 20 trading days before. A list that was not sent (nothing new on it, or Telegram failed) does not count, so a stock stays new until a message has named it, and one that stays on the list becomes new again once the last message naming it is more than 20 trading days old. A message is sent only when the list has at least one new ticker; it shows the whole list, new tickers marked with 🆕.
+5. **Borrow data** per ticker from the 16:05 `borrow_snapshot` (Interactive Brokers): "borrowable, x % p.a.", "not borrowable" (not in the IBKR file, or no shares available) or "no borrow data" (no 16:05 row, or IBKR gives no availability for it: unknown is never shown as not borrowable). The last line names the stocks that are **shortable at IBKR now** (in the 16:05 file with shares available, with their fee), "none" if there are none, with the stocks without borrow data named after it, or "borrow data not available today" when there is none for any stock (for example because the 16:05 snapshot is missing or failed). The borrow values are stored with the warning.
+
+Timing: the run is scheduled at 16:15 and waits (checking every 2 minutes, up to 40 minutes) until today's collection and the `borrow_1605` run are logged (only runs since their latest scheduled start count, so the 18:15 run waits for the 18:00 fallback although the failed 16:00 run is logged already); without the borrow snapshot after that it goes on without borrow data. A run started before 16:00 does not wait. If today's collection failed, no list is built (run status `partial`) and the 18:15 run (after the 18:00 fallback collection) builds it; tickers collected by the fallback have no 16:05 borrow rows.
+
+### Messages: never twice, retried when they fail
+Every message Telegram accepted is stored in `hype_warning_message`; a list with a row there is not sent again, so a second run on the same day (cron, the Pi-Cockpit button or a terminal) sends nothing (run status `skipped`). If Telegram does not take the message, the run is `partial` (exit status 1, shown in the Pi-Cockpit) and a later run of the same day (18:15) sends it. If Telegram took the message but it could not be stored (database down), the run is `partial` too, with the remark "sent but not recorded": a later run that day sends it again, and without one the list counts as not sent, so its stocks stay new and are not checked. A list is never sent on a later day: its stocks stay new, so the next day's list names them again. The warning is a normal message with a sound; the backup file is sent silently (see [backup.md](backup.md)), and failure messages of all jobs keep their sound. A failed run sends a failure message.
+
+### The check after 20 trading days, and the monthly message
+Every new warning (`is_new` = 1) of a list that was sent is checked once its 20 trading days are over (`hype_warning_eval`): entry at the close of the warning day, exit at the close 20 trading days later, the price return with the splits of `corporate_action` taken out, compared with IWM over the same days (`excess_pct`). For stocks that were shortable at the warning, the borrow cost over the holding time is stored too (mean 16:05 fee over the days held, else the warning day's fee, times calendar days / 360) and the result of a hypothetical short after that cost (`short_ret_pct`). Dividends are not included.
+
+So that every check has its exit price even when the ticker is no longer collected, the nightly prices job (`market_data.py`) also stores the tickers of warnings whose check is still open, taken from the same Grouped Daily download (no extra API call).
+
+Missing data is never counted as a hit. If the exit price or IWM's price is still missing 5 trading days after the exit day, the warning gets an outcome without a result: `delisted` (no price any more since `last_close_date`), `no_price` (entry or exit close missing) or `no_benchmark`; a move above +300% or below −75% from one available close to the next (days without a price are skipped) without a known split is `price_jump` (a data error, as in the evaluation). Only `ok` rows count.
+
+On the first trading day of a month (or one of the 4 trading days after it, if that run failed) the run sends the check of the warnings whose exit day was in the month before: how many finished and how many of them have a result, how many of those trailed IWM, the median and mean difference, the outcomes not counted, how many were borrowable at the warning (whatever their outcome) and for how many of those there is a short result (outcome `ok` and a known fee), for how many there was no borrow data ("unknown" instead of "none" when that is all of them), and for the ones with a short result the hypothetical short after borrow fee. A warning that got its result only after the message of its month (for example a delisting, known 5 trading days after the exit day), or whose monthly message was never sent, is included in the next monthly message, which says how many these are. With fewer than 20 warnings with a result the message says that this is too few to conclude anything. No message is sent if there is nothing to report.
+
+**Not the same measure as the evaluation.** The evaluation compared each stock with a matched control group of non-Reddit stocks (same size bucket, volatility and run-up); the check compares with IWM (Russell 2000), because the control group cannot be rebuilt live. The evaluation also used every listed day, the check only new warnings. The figures are therefore not identical to the 22 and 10 points above.
+
+**Can these stocks be shorted?** Rarely. In the evaluation about three quarters of these positions would not have been borrowable, and where borrowing was possible the effect was much smaller and fees ate it. The shortable line and the monthly short result show how that turns out live; it is not a reason to short them.
+
+The run writes one `collector_run` row (job `hype_warning`, `collection_date` = the Berlin day): `ok` when it stored or sent something, `skipped` when there was nothing to do (no US trading, nothing new, or another run of the job was active), `partial` when a message was not sent, was sent but not recorded, or, from 16:00 on, the list could not be built because the day's collection is missing, `failed` on an error.
+
+### Deploying on the Pi
+1. Update the project folder (e.g. `git pull`).
+2. Import the schema again; it only adds the missing tables `hype_warning`, `hype_warning_eval` and `hype_warning_message` (see [setup.md](setup.md#1-database-configuration)). The database user needs nothing beyond `SELECT` and `INSERT`.
+3. Add the two hype warning crontab lines (16:15 and 18:15) from [setup.md](setup.md#4-automation-cronjob).
+4. Restart the Pi-Cockpit (`sudo systemctl restart cockpit@<user>`) so it shows the job and its button.
+5. Optional, to check it: `venv/bin/python3 -m collectors.hype_warning` from the project root after 16:05 on a trading day; a second run sends nothing. The first list after deployment marks every ticker as new, since no earlier list was sent yet.
