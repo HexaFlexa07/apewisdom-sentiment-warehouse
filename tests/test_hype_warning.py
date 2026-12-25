@@ -352,11 +352,30 @@ class MonthlyMessageTest(unittest.TestCase):
         self.assertIn("median \u22125.0 pp, mean \u22125.0 pp", text)
         self.assertIn("Not counted: 1 with no prices any more (delisted or halted)", text)
         self.assertIn("Still waiting for prices: 1", text)
-        self.assertIn("Borrowable at the warning: 1. Hypothetical short after borrow fee: "
+        self.assertIn("Borrowable at the warning: 1, short result for 1\n"
+                      "Hypothetical short after borrow fee: "
                       "median +3.5 %, mean +3.5 %, 1 of 1 with a gain", text)
         self.assertIn("Too few warnings to conclude anything", text)
         self.assertIn("matched control group", text)
         self.assertNotIn("earlier months", text)
+
+    def test_borrowable_warning_without_a_result_is_counted_as_borrowable(self):
+        delisted = [self.ev(None, "delisted", borrowable=1)]
+        text = hw.monthly_message(date(2026, 12, 1), delisted, delisted, 0)
+        self.assertIn("Borrowable at the warning: 1, short result for 0", text)
+        self.assertNotIn("Hypothetical short", text)
+
+        evals = delisted + [self.ev(-5, borrowable=1, short=3.5),
+                            self.ev(-7, borrowable=1), self.ev(4)]    # -7: fee not known
+        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
+        self.assertIn("Borrowable at the warning: 3, short result for 1", text)
+        self.assertIn("median +3.5 %, mean +3.5 %, 1 of 1 with a gain", text)
+
+    def test_no_borrowable_warning(self):
+        evals = [self.ev(-5), self.ev(None, "delisted")]
+        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
+        self.assertIn("Borrowable at the warning: none", text)
+        self.assertNotIn("Hypothetical short", text)
 
     def test_results_of_earlier_months_are_named(self):
         evals = [self.ev(-20), self.ev(None, "delisted", exit_date=date(2026, 11, 27))]
@@ -785,7 +804,7 @@ class RunTest(unittest.TestCase):
         monthly = [t for t in self.sent_texts() if "check of December 2026" in t]
         self.assertEqual(len(monthly), 1)
         self.assertIn("Trailed IWM: 1 of 2 (50 %)", monthly[0])
-        self.assertIn("Borrowable at the warning: 1.", monthly[0])
+        self.assertIn("Borrowable at the warning: 1, short result for 1", monthly[0])
         self.assertIn(("monthly", jan4), {(m["kind"], m["ref_date"]) for m in self.db.messages()})
         # the next run that day sends neither again
         calls = self.post.call_count

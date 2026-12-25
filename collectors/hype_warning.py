@@ -496,6 +496,7 @@ def summarize(evals):
     return {"n": len(done), "behind": sum(1 for x in excess if x < 0),
             "median": statistics.median(excess) if excess else None,
             "mean": statistics.fmean(excess) if excess else None,
+            "borrowable": sum(1 for e in evals if e["borrowable"]),
             "shorts": shorts, "skipped": skipped}
 
 
@@ -532,14 +533,17 @@ def monthly_message(month_first, evals, all_evals, waiting):
         lines.append(f"Included from earlier months (not reported before): {earlier}")
     if waiting:
         lines.append(f"Still waiting for prices: {waiting}")
-    if s["shorts"]:
-        wins = sum(1 for x in s["shorts"] if x > 0)
-        lines.append(f"Borrowable at the warning: {len(s['shorts'])}. Hypothetical short "
-                     f"after borrow fee: median {fmt_pct(statistics.median(s['shorts']), 1, True)} %, "
-                     f"mean {fmt_pct(statistics.fmean(s['shorts']), 1, True)} %, "
-                     f"{wins} of {len(s['shorts'])} with a gain")
+    if s["borrowable"]:
+        lines.append(f"Borrowable at the warning: {s['borrowable']}, "
+                     f"short result for {len(s['shorts'])}")
     else:
         lines.append("Borrowable at the warning: none")
+    if s["shorts"]:
+        wins = sum(1 for x in s["shorts"] if x > 0)
+        lines.append("Hypothetical short after borrow fee: "
+                     f"median {fmt_pct(statistics.median(s['shorts']), 1, True)} %, "
+                     f"mean {fmt_pct(statistics.fmean(s['shorts']), 1, True)} %, "
+                     f"{wins} of {len(s['shorts'])} with a gain")
     if s["n"] < MIN_SAMPLE:
         lines.append(f"Too few warnings to conclude anything (fewer than {MIN_SAMPLE}).")
     total = summarize(all_evals)
