@@ -2,7 +2,7 @@
 
 The scripts used to lie side by side in the project root. They now live in folders, and every job is started as a module from the project root (see [setup.md](setup.md#commands-of-every-job)). An installation from before this change needs new crontab lines, an updated Pi-Cockpit service and a little clean-up, once.
 
-What does **not** change: the database and `schema.sql` (no import needed), the command-line arguments, the job names in `collector_run`, the log texts, the API routes, and the runtime files in the project root (`.env`, `venv/`, `cron.log`, `backup.log`, `cockpit_runs/`). `api.py`, `start_api.sh` and `backup.py` stay in the project root, so the FastAPI backend needs no change. The Mac app needs no change either.
+What does **not** change: the database and `schema.sql` (no import needed), the command-line arguments, the job names in `collector_run`, the log texts, the API routes, and the runtime files in the project root (`.env`, `venv/`, `cron.log`, `backup.log`, `cockpit_runs/`). `api.py`, `start_api.sh` and `backup.py` stay in the project root, so the FastAPI backend needs no change. The Mac app needs no change either. The hype warning was added after this change and does need a schema import and its own crontab lines: see [its deployment steps](collectors.md#deploying-on-the-pi).
 
 ## Where the files went
 | Before (project root) | Now |

@@ -320,8 +320,8 @@ CREATE TABLE IF NOT EXISTS `hype_warning` (
 -- entry at the close of the warning day (Date), exit at the close of
 -- exit_date, price return without dividends, splits from corporate_action
 -- taken out (split_factor = new shares per old share in between).
---   outcome:        ok, or why there is no result: delisted (no close from
---                   last_close_date on), no_price (entry or exit close
+--   outcome:        ok, or why there is no result: delisted (no close after
+--                   last_close_date), no_price (entry or exit close
 --                   missing), no_benchmark (IWM close missing), price_jump
 --                   (a move above +300% or below -75% from one available
 --                   close to the next without a known split, a data error in

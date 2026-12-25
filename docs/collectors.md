@@ -32,7 +32,7 @@ Prices, corporate actions and share counts for the collected tickers come from M
 
 ### Nightly prices: market_data.py (02:30)
 The trading day is taken from New York time: at 02:30 Berlin it is 20:30 (in the weeks of the daylight-saving offset 21:30) in New York, after Massive's day data is out (20:15 New York time), so the run gets the US day just ended; a run before 20:15 New York time gets the day before.
-1. `prices`: Massive Grouped Daily of that day (all US tickers in one call, unadjusted with `adjusted=false`, OTC included) is filtered to the tickers stored in `apewisdom_daily` for the same day (the 16:00 Berlin collection is 10:00 in New York that trading day) plus SPY and IWM, and stored in `price_daily`. Share classes are matched across spellings (`BRK.B`, `BRK-B`) and stored in the ApeWisdom spelling. Splits and dividends of the last 7 days (late announcements are caught; stored ones are skipped) for every ticker ever collected go into `corporate_action`. An empty Grouped Daily (weekend, holiday) is logged as `skipped`, not as an error; on a weekday it is asked again after 5 and 10 minutes first. A day that is stored already is not fetched again.
+1. `prices`: Massive Grouped Daily of that day (all US tickers in one call, unadjusted with `adjusted=false`, OTC included) is filtered to the tickers stored in `apewisdom_daily` for the same day (the 16:00 Berlin collection is 10:00 in New York that trading day) plus SPY and IWM and the tickers of [hype warnings](#the-check-after-20-trading-days-and-the-monthly-message) whose check is still open, and stored in `price_daily`. Share classes are matched across spellings (`BRK.B`, `BRK-B`) and stored in the ApeWisdom spelling. Splits and dividends of the last 7 days (late announcements are caught; stored ones are skipped) for every ticker ever collected go into `corporate_action`. An empty Grouped Daily (weekend, holiday) is logged as `skipped`, not as an error; on a weekday it is asked again after 5 and 10 minutes first. A day that is stored already is not fetched again.
 2. `edgar`: SEC's daily filing index of the previous days is read; for every collected ticker whose company (CIK, from SEC's ticker list in `ticker_cik`) filed a 10-Q, 10-K, 20-F or 40-F (or an amendment), the share counts of its XBRL companyfacts go into `edgar_shares` with their filing date. The job writes one `collector_run` row per EDGAR index day it handles (these rows mark the day as done) and none when no index day is due; a weekday whose index is not published yet is tried again on the next run (up to 3 days, then it counts as a holiday). Missed days of the last week are caught up.
 
 Telegram messages are sent only for a failed or partial job; the exit status is non-zero when a job failed. A missed day can be fetched by hand later, from the project root (its rows are then marked `reconstructed` = 1):
@@ -104,7 +104,7 @@ Every message Telegram accepted is stored in `hype_warning_message`; a list with
 ### The check after 20 trading days, and the monthly message
 Every new warning (`is_new` = 1) of a list that was sent is checked once its 20 trading days are over (`hype_warning_eval`): entry at the close of the warning day, exit at the close 20 trading days later, the price return with the splits of `corporate_action` taken out, compared with IWM over the same days (`excess_pct`). For stocks that were shortable at the warning, the borrow cost over the holding time is stored too (mean 16:05 fee over the days held, else the warning day's fee, times calendar days / 360) and the result of a hypothetical short after that cost (`short_ret_pct`). Dividends are not included.
 
-`price_daily` only stores the tickers collected on a day. So that every check has its exit price, the nightly prices job (`market_data.py`) also stores the tickers of warnings whose check is still open, taken from the same Grouped Daily download (no extra API call).
+So that every check has its exit price even when the ticker is no longer collected, the nightly prices job (`market_data.py`) also stores the tickers of warnings whose check is still open, taken from the same Grouped Daily download (no extra API call).
 
 Missing data is never counted as a hit. If the exit price or IWM's price is still missing 5 trading days after the exit day, the warning gets an outcome without a result: `delisted` (no price any more since `last_close_date`), `no_price` (entry or exit close missing) or `no_benchmark`; a move above +300% or below −75% from one available close to the next (days without a price are skipped) without a known split is `price_jump` (a data error, as in the evaluation). Only `ok` rows count.
 
@@ -119,10 +119,6 @@ The run writes one `collector_run` row (job `hype_warning`, `collection_date` = 
 ### Deploying on the Pi
 1. Update the project folder (e.g. `git pull`).
 2. Import the schema again; it only adds the missing tables `hype_warning`, `hype_warning_eval` and `hype_warning_message` (see [setup.md](setup.md#1-database-configuration)). The database user needs nothing beyond `SELECT` and `INSERT`.
-3. Add the two crontab lines (see [setup.md](setup.md#4-automation-cronjob)):
-   ```text
-   15 16 * * * cd /<your_project_path> && venv/bin/python3 -m collectors.hype_warning >> cron.log 2>&1
-   15 18 * * * cd /<your_project_path> && venv/bin/python3 -m collectors.hype_warning >> cron.log 2>&1
-   ```
+3. Add the two hype warning crontab lines (16:15 and 18:15) from [setup.md](setup.md#4-automation-cronjob).
 4. Restart the Pi-Cockpit (`sudo systemctl restart cockpit@<user>`) so it shows the job and its button.
 5. Optional, to check it: `venv/bin/python3 -m collectors.hype_warning` from the project root after 16:05 on a trading day; a second run sends nothing. The first list after deployment marks every ticker as new, since no earlier list was sent yet.
