@@ -461,6 +461,18 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(row[3], "price_jump")
         self.assertIsNone(row[10])
 
+    def test_jump_across_days_without_a_close_is_checked_with_the_splits_in_between(self):
+        closes = series(ENTRY, EXIT, 2)
+        for d in closes:
+            if d >= date(2026, 11, 18):
+                closes[d] = Decimal("40")                 # 1-for-20, executed during a halt
+        del closes[date(2026, 11, 16)], closes[date(2026, 11, 17)]
+        row = dict(zip(EVAL_FIELDS, self.evaluate(closes)))
+        self.assertEqual((row["outcome"], row["excess_pct"]), ("price_jump", None))
+        self.assertIn("2026-11-13..2026-11-18", row["remark"])
+        known = dict(zip(EVAL_FIELDS, self.evaluate(closes, splits=[(date(2026, 11, 17), 0.05)])))
+        self.assertEqual((known["outcome"], known["ret_pct"]), ("ok", Decimal("0.0")))
+
 
 # --------------------------------------------------------------------------
 # Whole runs

@@ -323,8 +323,9 @@ CREATE TABLE IF NOT EXISTS `hype_warning` (
 --   outcome:        ok, or why there is no result: delisted (no close from
 --                   last_close_date on), no_price (entry or exit close
 --                   missing), no_benchmark (IWM close missing), price_jump
---                   (a daily move above +300% or below -75% without a known
---                   split, a data error in the study); only 'ok' rows count
+--                   (a move above +300% or below -75% from one available
+--                   close to the next without a known split, a data error in
+--                   the study); only 'ok' rows count
 --   ret_pct / iwm_ret_pct / excess_pct: return of the stock and of IWM over
 --                   the same days, and their difference, in %
 --   borrowable:     1 = in the IBKR file with shares available at the warning
