@@ -49,7 +49,7 @@ EVAL_FIELDS = ("Date", "Ticker", "exit_date", "outcome", "entry_close", "exit_cl
                "split_factor", "last_close_date", "ret_pct", "iwm_ret_pct", "excess_pct",
                "borrowable", "borrow_fee_avg_pct", "borrow_days", "borrow_cost_pct",
                "short_ret_pct", "remark", "evaluated_utc")
-MESSAGE_FIELDS = ("kind", "ref_date", "sent_utc", "late", "text")
+MESSAGE_FIELDS = ("kind", "ref_date", "sent_utc", "text")
 
 
 class FakeDb:
@@ -60,7 +60,7 @@ class FakeDb:
         self.shares = []       # (Ticker, Date, shares, ticker_type)
         self.ciks = []         # (Ticker, cik, valid_from)
         self.edgar = []        # (cik, accn, concept, period_end, shares, filed, form)
-        self.splits = []       # (Ticker, effective_date, split_from, split_to)
+        self.splits = []       # (Ticker, effective_date, split_from, split_to), of any source
         self.borrow = []       # (Date, Ticker, in_file, available, capped, fee)
         self.tables = {"hype_warning": {}, "hype_warning_eval": {}, "hype_warning_message": {}}
         self.handlers = {}
@@ -70,7 +70,8 @@ class FakeDb:
             key=lambda r: (r[2], r[0]))
         h[norm(hw.COLLECTED_SQL)] = lambda p, ins: [(1,) for r in self.daily if r[0] == p[0]][:1]
         h[norm(hw.RUN_LOGGED_SQL)] = lambda p, ins: [
-            (1,) for r in self.runs if (r["job"], r["collection_date"]) == (p[0], p[1])][:1]
+            (1,) for r in self.runs if (r["job"], r["collection_date"]) == (p[0], p[1])
+            and r["start_utc"] >= p[2]][:1]
         h[norm(hw.CLOSES_SQL)] = lambda p, ins: [
             r for r in self.prices if r[0] in ins and p[0] <= r[1] <= p[1] and r[3] is not None]
         h[norm(hw.SHARES_SQL)] = lambda p, ins: [
@@ -84,27 +85,30 @@ class FakeDb:
         h[norm(hw.BORROW_FEES_SQL)] = lambda p, ins: [
             (r[1], r[0], r[5]) for r in self.borrow
             if r[1] in ins and r[2] == 1 and r[5] is not None and p[0] <= r[0] <= p[1]]
-        h[norm(hw.RECENT_LISTED_SQL)] = lambda p, ins: sorted(
-            {(w["Ticker"],) for w in self.warnings() if p[0] <= w["Date"] < p[1]})
+        h[norm(hw.RECENT_WARNED_SQL)] = lambda p, ins: sorted(
+            {(w["Ticker"],) for w in self.warnings()
+             if p[0] <= w["Date"] < p[1] and self.was_sent(w["Date"])})
         h[norm(hw.WARNINGS_SQL)] = lambda p, ins: [
             tuple(w[k] for k in ("Date", "Ticker", "Name", "bucket", "market_cap", "is_new",
                                  "borrow_known", "borrow_in_file", "borrow_available",
                                  "borrow_available_capped", "borrow_fee_pct"))
-            for w in sorted(self.warnings(), key=lambda w: (w["Date"], w["bucket"],
-                                                            w["market_cap"]))
-            if p[0] <= w["Date"] <= p[1]]
+            for w in sorted(self.warnings(), key=lambda w: (w["bucket"], w["market_cap"]))
+            if w["Date"] == p[0]]
         h[norm(hw.OPEN_WARNINGS_SQL)] = lambda p, ins: [
             (w["Date"], w["Ticker"], w["borrow_in_file"], w["borrow_available"],
              w["borrow_fee_pct"])
             for w in sorted(self.warnings(), key=lambda w: (w["Date"], w["Ticker"]))
             if w["is_new"] and (w["Date"], w["Ticker"]) not in self.tables["hype_warning_eval"]
-            and w["Date"] < p[0]]
+            and w["Date"] < p[0] and self.was_sent(w["Date"])]
         h[norm(hw.EVALS_SQL)] = lambda p, ins: [
             tuple(e[k] for k in ("Date", "Ticker", "exit_date", "outcome", "excess_pct",
-                                 "borrowable", "short_ret_pct"))
+                                 "borrowable", "short_ret_pct", "evaluated_utc"))
             for e in sorted(self.evals(), key=lambda e: (e["exit_date"], e["Ticker"]))]
         h[norm(hw.MESSAGES_SQL)] = lambda p, ins: [
-            (m["kind"], m["ref_date"]) for m in self.messages() if m["ref_date"] >= p[0]]
+            (m["ref_date"], m["sent_utc"]) for m in self.messages() if m["kind"] == p[0]]
+
+    def was_sent(self, day):
+        return ("daily", day) in self.tables["hype_warning_message"]
 
     def warnings(self):
         return [dict(zip(WARNING_FIELDS, r)) for r in self.tables["hype_warning"].values()]
@@ -115,7 +119,13 @@ class FakeDb:
     def messages(self):
         return [dict(zip(MESSAGE_FIELDS, r)) for r in self.tables["hype_warning_message"].values()]
 
-    def add_warning(self, day, ticker, bucket="nano", mcap=20e6, is_new=1, borrow=None):
+    def add_message(self, kind, ref_date, sent_utc=CREATED):
+        self.tables["hype_warning_message"][(kind, ref_date)] = (kind, ref_date, sent_utc, "text")
+
+    def add_warning(self, day, ticker, bucket="nano", mcap=20e6, is_new=1, borrow=None,
+                    sent=True):
+        if sent:
+            self.add_message("daily", day)
         in_file, available, fee = borrow or (None, None, None)
         row = (day, ticker, f"{ticker} Inc", 5, 100, bucket, Decimal(str(mcap)), 1, "massive",
                day, Decimal("1"), day, is_new, int(borrow is not None), in_file, available,
@@ -176,7 +186,14 @@ class FakeCursor:
             sql = IN_RE.sub("IN ({})", sql)
         if sql not in db.handlers:
             raise AssertionError(f"unexpected SQL: {sql}")
-        self.result = [tuple(r) for r in db.handlers[sql](tuple(params), ins)]
+        # as in InnoDB, a transaction sees its own uncommitted rows
+        own = {table: {k: r for t, k, r in self.conn.pending if t == table} for table in db.tables}
+        committed = db.tables
+        db.tables = {table: {**rows, **own[table]} for table, rows in committed.items()}
+        try:
+            self.result = [tuple(r) for r in db.handlers[sql](tuple(params), ins)]
+        finally:
+            db.tables = committed
 
     def fetchall(self):
         return self.result
@@ -302,10 +319,6 @@ class DailyMessageTest(unittest.TestCase):
         text = hw.daily_message(TODAY, [warning("TINY"), warning("LATE", known=0)])
         self.assertIn("Shortable at IBKR now: TINY (12.8 % p.a.) (no borrow data for LATE)", text)
 
-    def test_late_list_says_so(self):
-        self.assertIn("Sent late: this is the list of 2026-12-28", hw.daily_message(
-            TODAY, [warning("TINY")], late=True))
-
     def test_long_list_stays_within_telegram_limit(self):
         many = [warning(f"T{i:03d}", name="X" * 80) for i in range(100)]
         text = hw.daily_message(TODAY, many)
@@ -315,8 +328,9 @@ class DailyMessageTest(unittest.TestCase):
 
 
 class MonthlyMessageTest(unittest.TestCase):
-    def ev(self, excess, outcome="ok", borrowable=0, short=None):
-        return {"outcome": outcome, "excess_pct": None if excess is None else Decimal(str(excess)),
+    def ev(self, excess, outcome="ok", borrowable=0, short=None, exit_date=date(2026, 12, 15)):
+        return {"exit_date": exit_date, "outcome": outcome,
+                "excess_pct": None if excess is None else Decimal(str(excess)),
                 "borrowable": borrowable,
                 "short_ret_pct": None if short is None else Decimal(str(short))}
 
@@ -337,6 +351,12 @@ class MonthlyMessageTest(unittest.TestCase):
                       "median +3.5 %, mean +3.5 %, 1 of 1 with a gain", text)
         self.assertIn("Too few warnings to conclude anything", text)
         self.assertIn("matched control group", text)
+        self.assertNotIn("earlier months", text)
+
+    def test_results_of_earlier_months_are_named(self):
+        evals = [self.ev(-20), self.ev(None, "delisted", exit_date=date(2026, 11, 27))]
+        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
+        self.assertIn("Included from earlier months (not reported before): 1", text)
 
     def test_only_missing_prices_is_still_reported(self):
         evals = [self.ev(None, "no_price")]
@@ -487,12 +507,16 @@ class RunTest(unittest.TestCase):
         db.borrow += [(day, "TINY", 1, 5000, 0, Decimal("12.8")),
                       (day, "MIDC", 0, None, 0, None),
                       (day, "RSPL", 1, 200000, 0, Decimal("0.8"))]
-        db.runs += [{"job": "apewisdom", "collection_date": day, "status": "ok"},
-                    {"job": "borrow_1605", "collection_date": day, "status": "ok"}]
+        self.add_run("apewisdom", day, 15, 0)
+        self.add_run("borrow_1605", day, 15, 5)
 
-    def run_main(self, now=utc(2026, 12, 28, 15, 15)):
+    def add_run(self, job, day, hour_utc, minute, status="ok"):
+        self.db.runs.append({"job": job, "collection_date": day, "status": status,
+                             "start_utc": datetime(day.year, day.month, day.day, hour_utc, minute)})
+
+    def run_main(self, now=utc(2026, 12, 28, 15, 15), sleep=None):
         with contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
-            return hw.main([], sleep=self.sleeps.append, now=now)
+            return hw.main([], sleep=sleep or self.sleeps.append, now=now)
 
     def runs(self):
         return [r for r in self.db.runs if r["job"] == hw.JOB]
@@ -525,8 +549,7 @@ class RunTest(unittest.TestCase):
         self.assertIn("Mid &amp; Co", text)
         self.assertIn("Shortable at IBKR now: RSPL (0.8 % p.a.), TINY (12.8 % p.a.)", text)
         (message,) = self.db.messages()
-        self.assertEqual((message["kind"], message["ref_date"], message["late"]),
-                         ("daily", TODAY, 0))
+        self.assertEqual((message["kind"], message["ref_date"]), ("daily", TODAY))
         (run,) = self.runs()
         self.assertEqual((run["status"], run["collection_date"], run["rows_written"]),
                          ("ok", TODAY, 3))
@@ -568,15 +591,44 @@ class RunTest(unittest.TestCase):
         self.post.assert_called_once()
         self.assertEqual(len(self.db.messages()), 1)
 
-    def test_unsent_list_of_an_earlier_day_is_sent_late(self):
-        self.db.add_warning(PREV, "OLDX", borrow=(1, 100, Decimal("5")))
+    def test_unsent_list_of_an_earlier_day_is_not_sent_and_its_stocks_stay_new(self):
+        self.db.add_warning(PREV, "OLDX", sent=False)
+        for ticker in ("TINY", "MIDC", "RSPL"):
+            self.db.add_warning(PREV, ticker, sent=False)
         self.assertEqual(self.run_main(), 0)
-        texts = self.sent_texts()
-        self.assertEqual(len(texts), 2)
-        self.assertIn("Sent late: this is the list of 2026-12-24", texts[0])
-        self.assertIn("OLDX", texts[0])
-        self.assertEqual({(m["ref_date"], m["late"]) for m in self.db.messages()},
-                         {(PREV, 1), (TODAY, 0)})
+        (text,) = self.sent_texts()
+        self.assertIn("Reddit hype warning 2026-12-28", text)
+        self.assertNotIn("OLDX", text)
+        self.assertIn("\U0001f195 <b>TINY</b>", text)
+        self.assertEqual([m["ref_date"] for m in self.db.messages()], [TODAY])
+
+    def test_split_stored_by_two_sources_counts_once(self):
+        # the nightly job and the backfill both stored the 1-for-10 split
+        self.db.splits.append(("RSPL", date(2026, 12, 23), Decimal("10"), Decimal("1")))
+        self.assertEqual(self.run_main(), 0)
+        listed = {w["Ticker"]: w for w in self.db.warnings()}
+        self.assertEqual((listed["RSPL"]["shares"], listed["RSPL"]["market_cap"]),
+                         (5_000_000, Decimal("15000000.0")))
+
+    def test_split_stored_by_two_sources_counts_once_in_the_check(self):
+        entry = date(2026, 11, 23)
+        exit_ = hw.add_trading_days(entry, 20)
+        split_day = date(2026, 12, 7)
+        self.db.add_warning(entry, "OLDA")
+        self.db.splits += [("OLDA", split_day, Decimal("10"), Decimal("1"))] * 2
+        for d in hw.trading_days(entry, exit_):
+            self.db.prices += [("IWM", d, "massive_backfill", Decimal("200")),
+                               ("OLDA", d, "massive", Decimal("20" if d >= split_day else "2"))]
+        self.assertEqual(self.run_main(), 0)
+        (row,) = self.db.evals()
+        self.assertEqual((row["outcome"], row["split_factor"], row["ret_pct"]),
+                         ("ok", Decimal("0.1"), Decimal("0.0")))
+
+    def test_warnings_of_an_unsent_list_are_not_evaluated(self):
+        self.db.add_warning(date(2026, 11, 2), "OLDX", sent=False)
+        self.db.add_warning(date(2026, 11, 3), "OLDY")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual({e["Ticker"] for e in self.db.evals()}, {"OLDY"})
 
     def test_not_a_trading_day(self):
         self.assertEqual(self.run_main(utc(2026, 12, 25, 15, 15)), 0)
@@ -595,17 +647,59 @@ class RunTest(unittest.TestCase):
 
     def test_failed_collection_builds_no_list(self):
         self.db.daily = [r for r in self.db.daily if r[0] != TODAY]
-        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.run_main(), 1)
         self.assertEqual(self.sleeps, [])                 # the collector logged its failure
         self.assertEqual(self.db.warnings(), [])
-        self.assertEqual(self.runs()[-1]["status"], "skipped")
+        self.assertEqual(self.runs()[-1]["status"], "partial")
+        self.assertIn("list not built", self.runs()[-1]["remark"])
         self.post.assert_not_called()
+
+    def test_fallback_collection_still_running_is_waited_for(self):
+        stored = self.db.daily
+        self.db.daily = []
+        self.db.runs = []
+        self.add_run("apewisdom", TODAY, 15, 0, "failed")
+        self.add_run("borrow_1605", TODAY, 15, 5, "failed")
+
+        def sleep(delay):
+            self.sleeps.append(delay)
+            if len(self.sleeps) == 3:
+                self.db.daily = stored
+                self.add_run("apewisdom", TODAY, 17, 0)
+
+        self.assertEqual(self.run_main(utc(2026, 12, 28, 17, 15), sleep), 0)
+        self.assertEqual(len(self.sleeps), 3)
+        self.assertEqual(len(self.sent_texts()), 1)
+        self.assertEqual(self.runs()[-1]["status"], "ok")
+
+    def test_failed_fallback_collection_ends_the_waiting(self):
+        self.db.daily = []
+        self.add_run("apewisdom", TODAY, 17, 0, "failed")
+        self.assertEqual(self.run_main(utc(2026, 12, 28, 17, 15)), 1)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self.runs()[-1]["status"], "partial")
+
+    def test_borrow_run_from_before_its_scheduled_time_does_not_end_the_waiting(self):
+        self.db.runs = []
+        self.add_run("apewisdom", TODAY, 15, 0)
+        self.add_run("borrow_1605", TODAY, 9, 0, "failed")
+        borrow, self.db.borrow = self.db.borrow, []
+
+        def sleep(delay):
+            self.sleeps.append(delay)
+            self.db.borrow = borrow
+            self.add_run("borrow_1605", TODAY, 15, 5)
+
+        self.assertEqual(self.run_main(sleep=sleep), 0)
+        self.assertEqual(len(self.sleeps), 1)
+        self.assertEqual({w["borrow_known"] for w in self.db.warnings()}, {1})
 
     def test_run_before_the_collection_does_not_wait(self):
         self.db.daily = [r for r in self.db.daily if r[0] != TODAY]
         self.db.runs = []
         self.assertEqual(self.run_main(utc(2026, 12, 28, 9, 0)), 0)
         self.assertEqual(self.sleeps, [])
+        self.assertEqual(self.runs()[-1]["status"], "skipped")
 
     def test_failure_is_reported_with_sound(self):
         with mock.patch.object(hw, "evaluate_due", side_effect=RuntimeError("boom")):
@@ -656,6 +750,66 @@ class RunTest(unittest.TestCase):
         calls = self.post.call_count
         self.assertEqual(self.run_main(utc(2027, 1, 4, 17, 15)), 0)
         self.assertEqual(self.post.call_count, calls)
+
+    def monthly_texts(self):
+        return [t for t in self.sent_texts() if "Reddit hype warning: check of" in t]
+
+    def run_at(self, *args):
+        now = utc(*args)
+        with mock.patch.object(hw, "utc_now", return_value=now.replace(tzinfo=None)):
+            return self.run_main(now)
+
+    def test_result_known_after_the_monthly_message_is_in_the_next_one_only(self):
+        entry = date(2026, 11, 30)                        # exit day 29 December
+        self.db.add_warning(entry, "OLDA")
+        self.db.add_warning(entry, "GONE")                # delisted: no exit price
+        for d in hw.trading_days(entry, date(2027, 1, 29)):
+            self.db.prices.append(("IWM", d, "massive_backfill", Decimal("200")))
+            if d <= date(2026, 12, 29):
+                self.db.prices.append(("OLDA", d, "massive", Decimal("10")))
+            if d <= date(2026, 12, 11):
+                self.db.prices.append(("GONE", d, "massive", Decimal("10")))
+        self.db.shares = []                               # no new daily warnings
+        self.db.ciks = []
+        for day in (date(2027, 1, 4), date(2027, 1, 7), date(2027, 2, 1), date(2027, 3, 1)):
+            self.db.daily.append((day, 1, "NEWT", "Newly Listed", 150))
+            self.add_run("apewisdom", day, 15, 0)
+            self.add_run("borrow_1605", day, 15, 5)
+        self.assertEqual(self.run_at(2027, 1, 4, 15, 15), 0)
+        (january,) = self.monthly_texts()
+        self.assertIn("Still waiting for prices: 1", january)
+        self.assertNotIn("Not counted", january)
+
+        self.assertEqual(self.run_at(2027, 1, 7, 15, 15), 0)
+        self.assertEqual({e["Ticker"]: e["outcome"] for e in self.db.evals()},
+                         {"OLDA": "ok", "GONE": "delisted"})
+        self.assertEqual(len(self.monthly_texts()), 1)
+
+        self.assertEqual(self.run_at(2027, 2, 1, 15, 15), 0)
+        (_, february) = self.monthly_texts()
+        self.assertIn("check of January 2027", february)
+        self.assertIn("Warnings finished (20 trading days after the warning): 0", february)
+        self.assertIn("Not counted: 1 with no prices any more", february)
+        self.assertIn("Included from earlier months (not reported before): 1", february)
+
+        self.assertEqual(self.run_at(2027, 3, 1, 15, 15), 0)
+        self.assertEqual(len(self.monthly_texts()), 2)
+
+    def test_results_of_a_month_without_a_message_are_in_the_next_one(self):
+        # The January message covered December; the February one was never sent.
+        self.db.add_message("monthly", date(2027, 1, 4), datetime(2027, 1, 6, 15, 15))
+        ok = ("ok", None, None, Decimal("1"), None, Decimal("-9"), Decimal("1"), Decimal("-10"),
+              0, None, None, None, None, None)
+        for entry, ticker, exit_, evaluated in (
+                (date(2026, 11, 30), "SEEN", date(2026, 12, 29), datetime(2026, 12, 30, 15, 15)),
+                (date(2026, 12, 3), "LOST", date(2027, 1, 4), datetime(2027, 1, 5, 15, 15))):
+            self.db.add_warning(entry, ticker)
+            self.db.tables["hype_warning_eval"][(entry, ticker)] = (
+                entry, ticker, exit_, *ok, evaluated)
+        self.assertEqual(self.run_at(2027, 3, 1, 15, 15), 1)      # no collection that day
+        (march,) = self.monthly_texts()
+        self.assertIn("Warnings finished (20 trading days after the warning): 1", march)
+        self.assertIn("Included from earlier months (not reported before): 1", march)
 
 
 class OpenWarningTickersTest(unittest.TestCase):

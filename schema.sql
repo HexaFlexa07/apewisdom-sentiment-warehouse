@@ -287,8 +287,9 @@ CREATE TABLE IF NOT EXISTS `finra_short_interest` (
 --                  shares_snapshot, 'edgar' = edgar_shares, as of shares_asof),
 --                  corrected for the splits between shares_asof and close_date
 --   close_price / close_date: the newest unadjusted close before Date
---   is_new:        1 = not on the list on any of the 20 trading days before;
---                  only these rows are evaluated
+--   is_new:        1 = in no list sent on the 20 trading days before (a day
+--                  whose list was sent has a 'daily' hype_warning_message);
+--                  only these rows of sent lists are evaluated
 --   borrow_known:  1 = a 16:05 borrow_snapshot row of the ticker existed; then
 --                  borrow_in_file / borrow_available / borrow_available_capped /
 --                  borrow_fee_pct are copied from it
@@ -315,7 +316,7 @@ CREATE TABLE IF NOT EXISTS `hype_warning` (
   PRIMARY KEY (`Date`,`Ticker`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- The check of a new warning (hype_warning.is_new = 1) after 20 trading days:
+-- The check of a new warning (hype_warning.is_new = 1, list sent) after 20 trading days:
 -- entry at the close of the warning day (Date), exit at the close of
 -- exit_date, price return without dividends, splits from corporate_action
 -- taken out (split_factor = new shares per old share in between).
@@ -353,14 +354,13 @@ CREATE TABLE IF NOT EXISTS `hype_warning_eval` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- Every hype warning message Telegram accepted: kind 'daily' (ref_date = the
--- list's day; late = 1 when sent on a later day) or 'monthly' (ref_date = the
--- first trading day of the month it was sent in), with its text. A message
--- with a row here is never sent again.
+-- list's day, on which it was sent) or 'monthly' (ref_date = the first trading
+-- day of the month it was sent in), with its text. A message with a row here is
+-- never sent again.
 CREATE TABLE IF NOT EXISTS `hype_warning_message` (
   `kind` enum('daily','monthly') NOT NULL,
   `ref_date` date NOT NULL,
   `sent_utc` datetime NOT NULL,
-  `late` tinyint(1) NOT NULL DEFAULT 0,
   `text` text NOT NULL,
   PRIMARY KEY (`kind`,`ref_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
