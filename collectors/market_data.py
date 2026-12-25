@@ -7,7 +7,8 @@ ET. Two jobs, each logged to collector_run:
 prices  Massive Grouped Daily (adjusted=false, include_otc=true) of the US
         trading day, filtered to the tickers stored in apewisdom_daily for the
         same calendar day (the 16:00 Berlin collection is 10:00 New York time
-        of that trading day) plus SPY and IWM, into price_daily (source
+        of that trading day) plus SPY and IWM and the tickers of hype warnings
+        still being checked (hype_warning.py), into price_daily (source
         'massive'). Share classes are matched across spellings (BRK.B, BRK-B)
         and stored in the ApeWisdom spelling. Splits and dividends of the last
         CA_LOOKBACK_DAYS days (so late announcements are caught) for every
@@ -52,6 +53,7 @@ from collectors.collector_common import (
     short_reason,
     utc_now,
 )
+from collectors.hype_warning import open_warning_tickers
 from collectors.market_sources import (
     ALL_TICKERS_SQL,
     DAY_TICKERS_SQL,
@@ -103,7 +105,8 @@ EDGAR_DONE_SQL = """SELECT DISTINCT collection_date FROM collector_run
 # --------------------------------------------------------------------------
 
 def load_price_inputs(day):
-    """(tickers collected on day, all tickers ever collected, day already stored)."""
+    """(tickers collected on day, all tickers ever collected, day already stored,
+    tickers of hype warnings still being checked)."""
     db = connect_db()
     try:
         cursor = db.cursor()
@@ -111,7 +114,8 @@ def load_price_inputs(day):
         everyone = fetch_column(cursor, ALL_TICKERS_SQL)
         cursor.execute(PRICE_DAY_STORED_SQL, (day, SOURCE))
         stored = bool(cursor.fetchall())
-        return collected, everyone, stored
+        watched = open_warning_tickers(cursor, day)
+        return collected, everyone, stored, watched
     finally:
         close_quietly(db)
 
@@ -152,8 +156,8 @@ def fetch_grouped(client, day, sleep):
 def collect_prices(day, reconstructed, client, sleep):
     """Run the prices job; returns (status, log line, notes)."""
     run = {"job": JOB_PRICES, "collection_date": day, "start_utc": utc_now()}
-    collected, everyone, stored = retry(lambda: load_price_inputs(day), DB_RETRY_DELAYS,
-                                        is_transient_db_error, "Database read", sleep)
+    collected, everyone, stored, watched = retry(lambda: load_price_inputs(day), DB_RETRY_DELAYS,
+                                                 is_transient_db_error, "Database read", sleep)
     if stored:
         record_run({**run, "end_utc": utc_now(), "status": "skipped",
                     "remark": "day already stored"})
@@ -166,9 +170,13 @@ def collect_prices(day, reconstructed, client, sleep):
         return "skipped", f"No trading on {day} (Grouped Daily is empty).", note
 
     fetched = utc_now()
-    wanted = wanted_tickers(collected)
+    # Tickers of open hype warnings get their price from the same Grouped
+    # Daily download even on days they were not collected (no extra call).
+    wanted = wanted_tickers(list(collected) + list(watched))
     prices, missing = price_rows(results, wanted, day, SOURCE, fetched, reconstructed)
     status, notes = "ok", [f"{len(prices)} of {len(wanted)} tickers with a price"]
+    if watched:
+        notes.append(f"{len(watched)} tickers of open hype warnings")
     if not collected:
         status = "skipped"
         notes.append(f"no ApeWisdom tickers for {day}, benchmarks only")

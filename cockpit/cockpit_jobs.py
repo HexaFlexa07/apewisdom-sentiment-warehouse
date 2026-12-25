@@ -67,6 +67,11 @@ JOBS = (
         schedule="daily 21:45",
         description="IBKR borrow fee and shares available, slot 2145.",
         log_jobs=("borrow_2145",)),
+    Job("hype_warning", "Hype warning", "collectors/hype_warning.py",
+        schedule="daily 16:15 and 18:15",
+        description="Telegram warning about Reddit-hyped nano and micro caps, and its "
+                    "monthly check. A list that is sent already is not sent again.",
+        log_jobs=("hype_warning",)),
     Job("finra", "FINRA short data", "collectors/finra.py",
         schedule="daily 02:20",
         description="Short volume of the last US trading day and new short interest figures.",

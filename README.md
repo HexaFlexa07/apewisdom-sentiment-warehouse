@@ -9,7 +9,7 @@ The platform apewisdom.io provides this sentiment data via its API endpoints. Th
 ### The Solution
 To be able to analyze these market dynamics over the long term, this project implements a Relational Data Warehouse. Through a daily, automated script, the data is fetched and historicized to build a consistent database. This historical data storage enables analyses of trends, correlations, and market participant behavior either visually via a Grafana dashboard or programmatically through statistical models using the custom FastAPI interface.
 
-Next to the daily Reddit mentions, nightly jobs store the borrow fee and availability from Interactive Brokers, prices, splits, dividends and share counts from Massive and SEC EDGAR, and FINRA short data for the collected tickers. A small web app on the Pi, the Pi-Cockpit, shows the job status, starts jobs and browses the database read-only.
+Next to the daily Reddit mentions, nightly jobs store the borrow fee and availability from Interactive Brokers, prices, splits, dividends and share counts from Massive and SEC EDGAR, and FINRA short data for the collected tickers. On trading days a Telegram message warns about Reddit-hyped stocks below $300M market cap, which in the past trailed comparable stocks, and checks the warnings once a month. A small web app on the Pi, the Pi-Cockpit, shows the job status, starts jobs and browses the database read-only.
 
 ![Grafana Dashboard Example for Apple Inc.](docs/images/Grafana_Dashboard_AAPL-1.png)
 
@@ -18,7 +18,7 @@ Next to the daily Reddit mentions, nightly jobs store the borrow fee and availab
 ## Folders
 | Folder / file | Contents |
 | --- | --- |
-| `collectors/` | The scheduled jobs that collect data (ApeWisdom mentions, borrow snapshot, market data, share counts, FINRA short data) and their shared code |
+| `collectors/` | The scheduled jobs that collect data (ApeWisdom mentions, borrow snapshot, market data, share counts, FINRA short data), the daily hype warning, and their shared code |
 | `backfill/` | The scripts that load past data once, by hand |
 | `cockpit/` | The Pi-Cockpit web app for the Raspberry Pi and its systemd unit |
 | `mac_app/` | The Pi-Cockpit Mac app |
@@ -58,7 +58,7 @@ An installation from before the folder layout needs new crontab lines and an upd
 ## Documentation
 - [Setup and running](docs/setup.md): database, `.env`, Python environment, crontab, the command of every job, tests
 - [Database tables](docs/database.md)
-- [Collectors](docs/collectors.md): ApeWisdom mentions, borrow snapshot, market data, share count rotation, FINRA short data
+- [Collectors](docs/collectors.md): ApeWisdom mentions, borrow snapshot, market data, share count rotation, FINRA short data, hype warning
 - [Backfills](docs/backfills.md)
 - [FastAPI backend](docs/api.md): endpoints and Swagger UI
 - [Pi-Cockpit and Mac app](docs/cockpit.md)

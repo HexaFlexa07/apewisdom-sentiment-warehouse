@@ -314,5 +314,23 @@ class TelegramPostTest(unittest.TestCase):
             with self.assertRaisesRegex(backup.BackupError, "Telegram sendDocument failed"):
                 backup.telegram_post("t", "sendDocument", b"", "text/plain")
 
+    def test_backup_file_is_silent_and_failure_notice_makes_a_sound(self):
+        # The daily backup must not ring, so that the hype warning (same bot) stands out;
+        # a failure notice keeps its sound.
+        config = {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "apewisdom_database_2026-12-20.sql.gz"
+            path.write_bytes(b"x")
+            with mock.patch.object(backup, "telegram_post") as post:
+                backup.send_document(config, path, "caption")
+                backup.send_message(config, "FAILED")
+        (doc_method, doc_body), (msg_method, msg_body) = [
+            (c.args[1], c.args[2]) for c in post.call_args_list]
+        self.assertEqual(doc_method, "sendDocument")
+        self.assertIn(b'name="disable_notification"\r\n\r\ntrue', doc_body)
+        self.assertEqual(msg_method, "sendMessage")
+        self.assertNotIn(b"disable_notification", msg_body)
+
+
 if __name__ == "__main__":
     unittest.main()
