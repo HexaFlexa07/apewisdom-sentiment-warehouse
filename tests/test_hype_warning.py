@@ -103,8 +103,11 @@ class FakeDb:
             and w["Date"] < p[0] and self.was_sent(w["Date"])]
         h[norm(hw.EVALS_SQL)] = lambda p, ins: [
             tuple(e[k] for k in ("Date", "Ticker", "exit_date", "outcome", "excess_pct",
-                                 "borrowable", "short_ret_pct", "evaluated_utc"))
-            for e in sorted(self.evals(), key=lambda e: (e["exit_date"], e["Ticker"]))]
+                                 "borrowable", "short_ret_pct", "evaluated_utc",
+                                 "borrow_known", "borrow_in_file", "borrow_available"))
+            for e in sorted(({**w, **e} for e in self.evals() for w in self.warnings()
+                             if (w["Date"], w["Ticker"]) == (e["Date"], e["Ticker"])),
+                            key=lambda e: (e["exit_date"], e["Ticker"]))]
         h[norm(hw.MESSAGES_SQL)] = lambda p, ins: [
             (m["ref_date"], m["sent_utc"]) for m in self.messages() if m["kind"] == p[0]]
 
@@ -324,6 +327,16 @@ class DailyMessageTest(unittest.TestCase):
         text = hw.daily_message(TODAY, [warning("TINY"), warning("LATE", known=0)])
         self.assertIn("Shortable at IBKR now: TINY (12.8 % p.a.) (no borrow data for LATE)", text)
 
+    def test_availability_not_given_is_unknown_not_unborrowable(self):
+        text = hw.daily_message(TODAY, [warning("TINY", available=None)])
+        self.assertIn("no borrow data", text)
+        self.assertNotIn("not borrowable", text)
+        self.assertIn("Shortable at IBKR now: borrow data not available today", text)
+
+        text = hw.daily_message(TODAY, [warning("TINY", available=None),
+                                        warning("MIDC", available=0)])
+        self.assertIn("Shortable at IBKR now: none (no borrow data for TINY)", text)
+
     def test_long_list_stays_within_telegram_limit(self):
         many = [warning(f"T{i:03d}", name="X" * 80) for i in range(100)]
         text = hw.daily_message(TODAY, many)
@@ -333,10 +346,14 @@ class DailyMessageTest(unittest.TestCase):
 
 
 class MonthlyMessageTest(unittest.TestCase):
-    def ev(self, excess, outcome="ok", borrowable=0, short=None, exit_date=date(2026, 12, 15)):
+    def ev(self, excess, outcome="ok", borrowable=0, short=None, exit_date=date(2026, 12, 15),
+           known=1, in_file=None, available=None):
+        in_file = borrowable if in_file is None else in_file
         return {"exit_date": exit_date, "outcome": outcome,
                 "excess_pct": None if excess is None else Decimal(str(excess)),
-                "borrowable": borrowable,
+                "borrowable": borrowable, "borrow_known": known,
+                "borrow_in_file": in_file if known else None,
+                "borrow_available": 5000 if borrowable else available,
                 "short_ret_pct": None if short is None else Decimal(str(short))}
 
     def test_no_finished_warning_no_message(self):
@@ -347,7 +364,7 @@ class MonthlyMessageTest(unittest.TestCase):
                  self.ev(None, "delisted")]
         text = hw.monthly_message(date(2026, 12, 1), evals, evals, 1)
         self.assertIn("check of December 2026", text)
-        self.assertIn("Warnings finished (20 trading days after the warning): 3", text)
+        self.assertIn("Warnings finished (20 trading days after the warning): 4, with a result: 3", text)
         self.assertIn("Trailed IWM: 2 of 3 (67 %)", text)
         self.assertIn("median \u22125.0 pp, mean \u22125.0 pp", text)
         self.assertIn("Not counted: 1 with no prices any more (delisted or halted)", text)
@@ -355,7 +372,7 @@ class MonthlyMessageTest(unittest.TestCase):
         self.assertIn("Borrowable at the warning: 1, short result for 1\n"
                       "Hypothetical short after borrow fee: "
                       "median +3.5 %, mean +3.5 %, 1 of 1 with a gain", text)
-        self.assertIn("Too few warnings to conclude anything", text)
+        self.assertIn("Too few results to conclude anything", text)
         self.assertIn("matched control group", text)
         self.assertNotIn("earlier months", text)
 
@@ -375,7 +392,30 @@ class MonthlyMessageTest(unittest.TestCase):
         evals = [self.ev(-5), self.ev(None, "delisted")]
         text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
         self.assertIn("Borrowable at the warning: none", text)
+        self.assertNotIn("no borrow data", text)
         self.assertNotIn("Hypothetical short", text)
+
+    def borrowable_line(self, evals):
+        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
+        return next(x for x in text.splitlines() if x.startswith("Borrowable at the warning"))
+
+    def test_unknown_borrow_data_is_not_reported_as_not_borrowable(self):
+        no_row = self.ev(-5, known=0)
+        not_given = self.ev(-5, in_file=1, available=None)
+        no_shares = self.ev(-5, in_file=1, available=0)
+        self.assertEqual(self.borrowable_line([no_row, not_given]),
+                         "Borrowable at the warning: unknown, no borrow data for 2")
+        self.assertEqual(self.borrowable_line([no_row, no_shares]),
+                         "Borrowable at the warning: none, no borrow data for 1")
+        self.assertEqual(
+            self.borrowable_line([no_row, no_shares, self.ev(-5, borrowable=1, short=2)]),
+            "Borrowable at the warning: 1, short result for 1, no borrow data for 1")
+
+    def test_since_the_start_separates_warnings_without_a_result(self):
+        evals = [self.ev(-20), self.ev(5), self.ev(None, "delisted")]
+        text = hw.monthly_message(date(2026, 12, 1), evals[:1], evals, 0)
+        self.assertIn("Since the start: 3 finished, 2 with a result; of these 50 % trailed IWM, "
+                      "median \u22127.5 pp", text)
 
     def test_results_of_earlier_months_are_named(self):
         evals = [self.ev(-20), self.ev(None, "delisted", exit_date=date(2026, 11, 27))]
@@ -385,7 +425,7 @@ class MonthlyMessageTest(unittest.TestCase):
     def test_only_missing_prices_is_still_reported(self):
         evals = [self.ev(None, "no_price")]
         text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
-        self.assertIn("Warnings finished (20 trading days after the warning): 0", text)
+        self.assertIn("Warnings finished (20 trading days after the warning): 1, with a result: 0", text)
         self.assertIn("1 with a price missing", text)
 
 
@@ -804,7 +844,8 @@ class RunTest(unittest.TestCase):
         monthly = [t for t in self.sent_texts() if "check of December 2026" in t]
         self.assertEqual(len(monthly), 1)
         self.assertIn("Trailed IWM: 1 of 2 (50 %)", monthly[0])
-        self.assertIn("Borrowable at the warning: 1, short result for 1", monthly[0])
+        self.assertIn("Borrowable at the warning: 1, short result for 1, no borrow data for 1",
+                      monthly[0])
         self.assertIn(("monthly", jan4), {(m["kind"], m["ref_date"]) for m in self.db.messages()})
         # the next run that day sends neither again
         calls = self.post.call_count
@@ -848,7 +889,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.run_at(2027, 2, 1, 15, 15), 0)
         (_, february) = self.monthly_texts()
         self.assertIn("check of January 2027", february)
-        self.assertIn("Warnings finished (20 trading days after the warning): 0", february)
+        self.assertIn("Warnings finished (20 trading days after the warning): 1, with a result: 0", february)
         self.assertIn("Not counted: 1 with no prices any more", february)
         self.assertIn("Included from earlier months (not reported before): 1", february)
 
@@ -868,7 +909,7 @@ class RunTest(unittest.TestCase):
                 entry, ticker, exit_, *ok, evaluated)
         self.assertEqual(self.run_at(2027, 3, 1, 15, 15), 1)      # no collection that day
         (march,) = self.monthly_texts()
-        self.assertIn("Warnings finished (20 trading days after the warning): 1", march)
+        self.assertIn("Warnings finished (20 trading days after the warning): 1, with a result: 1", march)
         self.assertIn("Included from earlier months (not reported before): 1", march)
 
 

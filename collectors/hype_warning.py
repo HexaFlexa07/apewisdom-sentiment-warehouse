@@ -145,7 +145,7 @@ INPUT_WAIT_DELAYS = (120,) * 20
 # The monthly result is sent on the first trading day of the month, or (when
 # that failed) on one of the following ones.
 MONTHLY_SEND_TRADING_DAYS = 5
-# Fewer finished warnings than this: too few to conclude anything.
+# Fewer warnings with a result than this: too few to conclude anything.
 MIN_SAMPLE = 20
 
 # Telegram allows 4096 characters per message.
@@ -195,8 +195,10 @@ OPEN_WARNING_TICKERS_SQL = """SELECT DISTINCT w.Ticker FROM hype_warning w
     JOIN hype_warning_message m ON m.kind = 'daily' AND m.ref_date = w.Date
     LEFT JOIN hype_warning_eval e ON e.Date = w.Date AND e.Ticker = w.Ticker
     WHERE w.is_new = 1 AND e.Ticker IS NULL AND w.Date <= %s AND w.Date >= %s"""
-EVALS_SQL = """SELECT Date, Ticker, exit_date, outcome, excess_pct, borrowable, short_ret_pct,
-    evaluated_utc FROM hype_warning_eval ORDER BY exit_date, Ticker"""
+EVALS_SQL = """SELECT e.Date, e.Ticker, e.exit_date, e.outcome, e.excess_pct, e.borrowable,
+    e.short_ret_pct, e.evaluated_utc, w.borrow_known, w.borrow_in_file, w.borrow_available
+    FROM hype_warning_eval e JOIN hype_warning w ON w.Date = e.Date AND w.Ticker = e.Ticker
+    ORDER BY e.exit_date, e.Ticker"""
 MESSAGES_SQL = "SELECT ref_date, sent_utc FROM hype_warning_message WHERE kind = %s"
 
 WARNING_INSERT_SQL = """INSERT INTO hype_warning
@@ -407,14 +409,21 @@ def fmt_mcap(value):
     return f"${value / 1e6:.1f}M" if value < 10e6 else f"${value / 1e6:.0f}M"
 
 
-def is_shortable(w):
-    return bool(w["borrow_known"] and w["borrow_in_file"] and (w["borrow_available"] or 0) > 0)
+def shortable_state(w):
+    """True: shares to borrow at IBKR; False: not in its file or no shares;
+    None: unknown (no 16:05 borrow row, or the file gives no availability)."""
+    if not w["borrow_known"]:
+        return None
+    if not w["borrow_in_file"]:
+        return False
+    return None if w["borrow_available"] is None else w["borrow_available"] > 0
 
 
 def borrow_note(w):
-    if not w["borrow_known"]:
+    state = shortable_state(w)
+    if state is None:
         return "no borrow data"
-    if not is_shortable(w):
+    if not state:
         return "not borrowable"
     if w["borrow_fee_pct"] is None:
         return "borrowable, fee n/a"
@@ -446,13 +455,13 @@ def daily_message(day, warnings):
             lines.append(f"{mark}<b>{html.escape(w['ticker'])}</b> {html.escape(name)} "
                          f"({fmt_mcap(w['market_cap'])}) \u00b7 {borrow_note(w)}")
         blocks.append(lines)
-    if not any(w["borrow_known"] for w in warnings):
+    unknown = [html.escape(w["ticker"]) for w in warnings if shortable_state(w) is None]
+    if len(unknown) == len(warnings):
         shortable = "Shortable at IBKR now: borrow data not available today"
     else:
         names = [f"{html.escape(w['ticker'])} ({fee_text(w)})" for w in warnings
-                 if is_shortable(w)]
+                 if shortable_state(w)]
         shortable = "Shortable at IBKR now: " + (", ".join(names) or "none")
-        unknown = [html.escape(w["ticker"]) for w in warnings if not w["borrow_known"]]
         if unknown:
             shortable += f" (no borrow data for {', '.join(unknown)})"
     foot = [shortable,
@@ -484,7 +493,7 @@ def fit_message(head, blocks, foot):
 
 def summarize(evals):
     """Counts and statistics of evaluation dicts (outcome, excess_pct,
-    borrowable, short_ret_pct)."""
+    borrowable, short_ret_pct and the borrow values of the warning)."""
     done = [e for e in evals if e["outcome"] == "ok"]
     excess = [float(e["excess_pct"]) for e in done]
     shorts = [float(e["short_ret_pct"]) for e in done
@@ -497,6 +506,7 @@ def summarize(evals):
             "median": statistics.median(excess) if excess else None,
             "mean": statistics.fmean(excess) if excess else None,
             "borrowable": sum(1 for e in evals if e["borrowable"]),
+            "borrow_unknown": sum(1 for e in evals if shortable_state(e) is None),
             "shorts": shorts, "skipped": skipped}
 
 
@@ -519,7 +529,8 @@ def monthly_message(month_first, evals, all_evals, waiting):
     if not evals:
         return None
     lines = [f"\U0001f4ca <b>Reddit hype warning: check of {month_first:%B %Y}</b>",
-             f"Warnings finished (20 trading days after the warning): {s['n']}"]
+             f"Warnings finished (20 trading days after the warning): {len(evals)}, "
+             f"with a result: {s['n']}"]
     if s["n"]:
         lines.append(f"Trailed IWM: {s['behind']} of {s['n']} "
                      f"({fmt_pct(100 * s['behind'] / s['n'], 0)} %)")
@@ -534,10 +545,12 @@ def monthly_message(month_first, evals, all_evals, waiting):
     if waiting:
         lines.append(f"Still waiting for prices: {waiting}")
     if s["borrowable"]:
-        lines.append(f"Borrowable at the warning: {s['borrowable']}, "
-                     f"short result for {len(s['shorts'])}")
+        borrowable = f"{s['borrowable']}, short result for {len(s['shorts'])}"
     else:
-        lines.append("Borrowable at the warning: none")
+        borrowable = "unknown" if s["borrow_unknown"] == len(evals) else "none"
+    if s["borrow_unknown"]:
+        borrowable += f", no borrow data for {s['borrow_unknown']}"
+    lines.append(f"Borrowable at the warning: {borrowable}")
     if s["shorts"]:
         wins = sum(1 for x in s["shorts"] if x > 0)
         lines.append("Hypothetical short after borrow fee: "
@@ -545,11 +558,11 @@ def monthly_message(month_first, evals, all_evals, waiting):
                      f"mean {fmt_pct(statistics.fmean(s['shorts']), 1, True)} %, "
                      f"{wins} of {len(s['shorts'])} with a gain")
     if s["n"] < MIN_SAMPLE:
-        lines.append(f"Too few warnings to conclude anything (fewer than {MIN_SAMPLE}).")
+        lines.append(f"Too few results to conclude anything (fewer than {MIN_SAMPLE}).")
     total = summarize(all_evals)
     if total["n"]:
-        lines.append(f"Since the start: {total['n']} finished, "
-                     f"{fmt_pct(100 * total['behind'] / total['n'], 0)} % trailed IWM, "
+        lines.append(f"Since the start: {len(all_evals)} finished, {total['n']} with a result; "
+                     f"of these {fmt_pct(100 * total['behind'] / total['n'], 0)} % trailed IWM, "
                      f"median {fmt_pct(total['median'], 1, True)} pp")
     lines.append("The study compared with a matched control group, these figures with "
                  "IWM, so they are not the same measure.")
@@ -892,7 +905,8 @@ def send_monthly(today, sleep, notes, problems):
     def load(cursor):
         messages = fetch(cursor, MESSAGES_SQL, ("monthly",))
         evals = [dict(zip(("date", "ticker", "exit_date", "outcome", "excess_pct",
-                           "borrowable", "short_ret_pct", "evaluated_utc"), r))
+                           "borrowable", "short_ret_pct", "evaluated_utc", "borrow_known",
+                           "borrow_in_file", "borrow_available"), r))
                  for r in fetch(cursor, EVALS_SQL)]
         open_rows = fetch(cursor, OPEN_WARNINGS_SQL, (today,))
         return messages, evals, open_rows
