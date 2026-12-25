@@ -127,7 +127,8 @@ HOLD_TRADING_DAYS = 20
 # Exit or benchmark price still missing this many trading days after the exit
 # day: the warning is evaluated without a result.
 PRICE_GRACE_TRADING_DAYS = 5
-# Daily moves beyond these (split-corrected) are data errors in the study.
+# Moves from one close to the next beyond these (split-corrected) are data
+# errors, as in the study.
 GLITCH_UP, GLITCH_DOWN = 3.0, -0.75
 # IBKR charges borrow fees on an actual/360 basis.
 FEE_DAY_BASIS = 360
@@ -569,8 +570,7 @@ def evaluate(warning, today, closes, iwm, splits, fees, evaluated_utc):
         return None
     overdue = today > add_trading_days(exit_day, PRICE_GRACE_TRADING_DAYS)
     entry, exit_ = closes.get(entry_day), closes.get(exit_day)
-    window = [d for d in trading_days(entry_day, exit_day)]
-    seen = [d for d in window if d in closes]
+    seen = [d for d in trading_days(entry_day, exit_day) if d in closes]
     last_close_day = max(seen) if seen else None
     borrowable = int(bool(warning["borrow_in_file"]) and (warning["borrow_available"] or 0) > 0)
 
@@ -600,13 +600,11 @@ def evaluate(warning, today, closes, iwm, splits, fees, evaluated_utc):
         return row("no_price", f"no close on the exit day {exit_day}", entry=entry)
 
     # Unexplained jumps between consecutive closes (split-corrected): a data error.
-    for prev, cur in zip(window, window[1:]):
-        if prev in closes and cur in closes:
-            move = (float(closes[cur]) * split_factor(splits, prev, cur)
-                    / float(closes[prev]) - 1)
-            if move > GLITCH_UP or move < GLITCH_DOWN:
-                return row("price_jump", f"{prev}..{cur}: {move:+.0%} without a known split",
-                           entry=entry, exit=exit_)
+    for prev, cur in zip(seen, seen[1:]):
+        move = float(closes[cur]) * split_factor(splits, prev, cur) / float(closes[prev]) - 1
+        if move > GLITCH_UP or move < GLITCH_DOWN:
+            return row("price_jump", f"{prev}..{cur}: {move:+.0%} without a known split",
+                       entry=entry, exit=exit_)
     factor = split_factor(splits, entry_day, exit_day)
     ret = float(exit_) * factor / float(entry) - 1
     iwm_ret = float(iwm[exit_day]) / float(iwm[entry_day]) - 1
