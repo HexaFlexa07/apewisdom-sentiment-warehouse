@@ -171,7 +171,7 @@ EDGAR_SQL = """SELECT cik, accn, concept, period_end, shares, filed, form FROM e
 SPLITS_SQL = """SELECT Ticker, effective_date, split_from, split_to FROM corporate_action
     WHERE kind = 'split' AND Ticker IN ({})"""
 BORROW_SQL = """SELECT Ticker, in_file, available, available_capped, fee_pct FROM borrow_snapshot
-    WHERE Date = %s AND slot = '1605' AND Ticker IN ({})"""
+    WHERE Ticker IN ({}) AND Date = %s AND slot = '1605'"""
 BORROW_FEES_SQL = """SELECT Ticker, Date, fee_pct FROM borrow_snapshot
     WHERE slot = '1605' AND in_file = 1 AND fee_pct IS NOT NULL AND Ticker IN ({})
     AND Date >= %s AND Date <= %s"""
@@ -659,7 +659,8 @@ def fetch(cursor, sql, params=()):
 
 
 def fetch_in(cursor, sql, values, params=()):
-    """Rows of a query with one IN list (empty list: no rows)."""
+    """Rows of a query with one IN list (empty list: no rows). The IN list must
+    be the query's first placeholder: its values are bound before params."""
     values = list(values)
     if not values:
         return []
