@@ -18,20 +18,22 @@ skipped run. One run:
    Missing prices, delistings and unexplained price jumps get their own
    outcome and are never counted as a hit.
 2. On the first trading days of a month sends the result of the warnings that
-   finished in the month before (no message when none finished).
+   finished in the month before, and of earlier ones that no monthly message
+   has reported yet (no message when there are none).
 3. Builds today's list (unless it is stored already): today's Reddit top 100
    without ETFs and word-like tickers, with a market cap (newest known share
    count x newest unadjusted close before today, split-safe) below $300M,
    in two groups (below $50M, $50M to $300M), each with its borrow data from
-   the 16:05 snapshot. A ticker that was not on the list on any of the 20
-   trading days before is new. The list is stored in hype_warning.
-4. Sends the list when it has a new ticker and was not sent yet; a list of
-   one of the last days whose message failed is sent late.
+   the 16:05 snapshot. A ticker that no message sent in the 20 trading days
+   before named is new. The list is stored in hype_warning.
+4. Sends today's list when it has a new ticker and was not sent yet. Lists of
+   earlier days are never sent; their stocks stay new and are not evaluated.
 
 Every sent message is recorded in hype_warning_message, so a second run on the
 same day sends nothing twice. The run is logged to collector_run (job
-hype_warning); a message that could not be sent makes the run 'partial' and
-the exit status 1, and the next run tries again.
+hype_warning); a message that could not be sent, or a list that could not be
+built because the collection is missing, makes the run 'partial' and the exit
+status 1, and a later run of the same day tries again.
 
     python3 -m collectors.hype_warning
 """
@@ -81,7 +83,7 @@ MIN_MCAP = 1_000_000               # below: a measurement error, as in the study
 SHARES_STALE_DAYS = 400            # share counts older than this are not used
 CLOSE_STALE_TRADING_DAYS = 5       # the newest close must be at most this old
 EDGAR_VS_MASSIVE_MAX = 2.5         # EDGAR differs more (ADRs): Massive is used
-NEW_AFTER_TRADING_DAYS = 20        # "new": not on the list on the 20 trading days before
+NEW_AFTER_TRADING_DAYS = 20        # "new": in no message sent on the 20 trading days before
 
 # Word-like / jargon tickers whose Reddit "mentions" are mostly not about the
 # stock, and short tickers that are nevertheless discussed as the company:
@@ -129,15 +131,15 @@ GLITCH_UP, GLITCH_DOWN = 3.0, -0.75
 # IBKR charges borrow fees on an actual/360 basis.
 FEE_DAY_BASIS = 360
 
-# Before this Berlin time today's collection is not expected yet: a run then
-# does not wait for it.
-COLLECTION_TIME = dtime(16, 0)
+# Berlin start times of the collection (with its fallback) and of the borrow
+# snapshot. Before the first one today's collection is not expected yet: a run
+# then does not wait for it.
+COLLECTION_TIMES = (dtime(16, 0), dtime(18, 0))
+BORROW_TIME = dtime(16, 5)
 # Wait for today's collection and the 16:05 borrow snapshot: every 2 minutes,
 # for up to 40 minutes (the collector retries for about 25 minutes, the borrow
 # job waits for it and then downloads for up to 7.5 minutes).
 INPUT_WAIT_DELAYS = (120,) * 20
-# A daily list whose message failed is sent late for this many trading days.
-LATE_SEND_TRADING_DAYS = 5
 # The monthly result is sent on the first trading day of the month, or (when
 # that failed) on one of the following ones.
 MONTHLY_SEND_TRADING_DAYS = 5
@@ -157,7 +159,8 @@ LOCK_FILE = os.path.join(tempfile.gettempdir(), "apewisdom-hype-warning.lock")
 TOP_SQL = """SELECT Ticker, Name, `Rank`, Mentions FROM apewisdom_daily
     WHERE Date = %s AND `Rank` <= %s ORDER BY `Rank`, Ticker"""
 COLLECTED_SQL = "SELECT 1 FROM apewisdom_daily WHERE Date = %s LIMIT 1"
-RUN_LOGGED_SQL = "SELECT 1 FROM collector_run WHERE job = %s AND collection_date = %s LIMIT 1"
+RUN_LOGGED_SQL = """SELECT 1 FROM collector_run
+    WHERE job = %s AND collection_date = %s AND start_utc >= %s LIMIT 1"""
 CLOSES_SQL = """SELECT Ticker, Date, source, close_ FROM price_daily
     WHERE Ticker IN ({}) AND Date >= %s AND Date <= %s AND close_ IS NOT NULL"""
 SHARES_SQL = """SELECT Ticker, Date, shares, ticker_type FROM shares_snapshot
@@ -171,22 +174,28 @@ BORROW_SQL = """SELECT Ticker, in_file, available, available_capped, fee_pct FRO
 BORROW_FEES_SQL = """SELECT Ticker, Date, fee_pct FROM borrow_snapshot
     WHERE slot = '1605' AND in_file = 1 AND fee_pct IS NOT NULL AND Ticker IN ({})
     AND Date >= %s AND Date <= %s"""
-RECENT_LISTED_SQL = "SELECT DISTINCT Ticker FROM hype_warning WHERE Date >= %s AND Date < %s"
+# Only a list whose message was sent is a warning (also in the two queries of
+# open evaluations below).
+RECENT_WARNED_SQL = """SELECT DISTINCT w.Ticker FROM hype_warning w
+    JOIN hype_warning_message m ON m.kind = 'daily' AND m.ref_date = w.Date
+    WHERE w.Date >= %s AND w.Date < %s"""
 WARNINGS_SQL = """SELECT Date, Ticker, Name, bucket, market_cap, is_new, borrow_known,
     borrow_in_file, borrow_available, borrow_available_capped, borrow_fee_pct
-    FROM hype_warning WHERE Date >= %s AND Date <= %s ORDER BY Date, bucket, market_cap"""
+    FROM hype_warning WHERE Date = %s ORDER BY bucket, market_cap"""
 OPEN_WARNINGS_SQL = """SELECT w.Date, w.Ticker, w.borrow_in_file, w.borrow_available,
     w.borrow_fee_pct FROM hype_warning w
+    JOIN hype_warning_message m ON m.kind = 'daily' AND m.ref_date = w.Date
     LEFT JOIN hype_warning_eval e ON e.Date = w.Date AND e.Ticker = w.Ticker
     WHERE w.is_new = 1 AND e.Ticker IS NULL AND w.Date < %s ORDER BY w.Date, w.Ticker"""
 # The tickers whose evaluation is still open on a US trading day: market_data.py
 # stores their prices although they were not collected that day.
 OPEN_WARNING_TICKERS_SQL = """SELECT DISTINCT w.Ticker FROM hype_warning w
+    JOIN hype_warning_message m ON m.kind = 'daily' AND m.ref_date = w.Date
     LEFT JOIN hype_warning_eval e ON e.Date = w.Date AND e.Ticker = w.Ticker
     WHERE w.is_new = 1 AND e.Ticker IS NULL AND w.Date <= %s AND w.Date >= %s"""
-EVALS_SQL = """SELECT Date, Ticker, exit_date, outcome, excess_pct, borrowable, short_ret_pct
-    FROM hype_warning_eval ORDER BY exit_date, Ticker"""
-MESSAGES_SQL = "SELECT kind, ref_date FROM hype_warning_message WHERE ref_date >= %s"
+EVALS_SQL = """SELECT Date, Ticker, exit_date, outcome, excess_pct, borrowable, short_ret_pct,
+    evaluated_utc FROM hype_warning_eval ORDER BY exit_date, Ticker"""
+MESSAGES_SQL = "SELECT ref_date, sent_utc FROM hype_warning_message WHERE kind = %s"
 
 WARNING_INSERT_SQL = """INSERT INTO hype_warning
     (Date, Ticker, Name, `Rank`, Mentions, bucket, market_cap, shares, shares_source,
@@ -198,8 +207,8 @@ EVAL_INSERT_SQL = """INSERT INTO hype_warning_eval
      last_close_date, ret_pct, iwm_ret_pct, excess_pct, borrowable, borrow_fee_avg_pct,
      borrow_days, borrow_cost_pct, short_ret_pct, remark, evaluated_utc)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-MESSAGE_INSERT_SQL = """INSERT INTO hype_warning_message (kind, ref_date, sent_utc, late, text)
-    VALUES (%s, %s, %s, %s, %s)"""
+MESSAGE_INSERT_SQL = """INSERT INTO hype_warning_message (kind, ref_date, sent_utc, text)
+    VALUES (%s, %s, %s, %s)"""
 
 # MySQL/MariaDB error: table does not exist (schema.sql not imported yet).
 NO_TABLE_ERRNO = 1146
@@ -345,7 +354,7 @@ def warning_rows(today, top, inputs, recent, created_utc):
     top: [(ticker, name, rank, mentions)]; inputs: dict with 'closes'
     {key: {date: close}}, 'massive' {key: [(date, shares, type)]}, 'edgar'
     {key: [edgar rows]}, 'splits' {key: [(date, ratio)]}, 'borrow' {key: row};
-    recent: keys of tickers on the list in the 20 trading days before today.
+    recent: keys of tickers named in a message of the 20 trading days before today.
     """
     rows, notes = [], {"no_mcap": [], "excluded": 0}
     oldest_close = subtract_trading_days(today, CLOSE_STALE_TRADING_DAYS)
@@ -415,13 +424,11 @@ def fee_text(w):
         f"{fmt_pct(float(w['borrow_fee_pct']))} % p.a."
 
 
-def daily_message(day, warnings, late=False):
+def daily_message(day, warnings):
     """The HTML text of one day's list; warnings: dicts of hype_warning rows."""
-    head = [f"\u26a0\ufe0f <b>Reddit hype warning {day.isoformat()}</b>"]
-    if late:
-        head.append(f"<i>Sent late: this is the list of {day.isoformat()}.</i>")
-    head.append("These stocks from the Reddit top 100 are statistically likely to "
-                "underperform over the next 20 trading days:")
+    head = [f"\u26a0\ufe0f <b>Reddit hype warning {day.isoformat()}</b>",
+            "These stocks from the Reddit top 100 are statistically likely to "
+            "underperform over the next 20 trading days:"]
     blocks = []
     for bucket, title, behind in BUCKETS:
         members = [w for w in warnings if w["bucket"] == bucket]
@@ -447,7 +454,8 @@ def daily_message(day, warnings, late=False):
         if unknown:
             shortable += f" (no borrow data for {', '.join(unknown)})"
     foot = [shortable,
-            "\U0001f195 = new on the list. Single stocks can still rise sharply. "
+            f"\U0001f195 = new (in no warning of the last {NEW_AFTER_TRADING_DAYS} trading "
+            "days). Single stocks can still rise sharply. "
             "A warning before buying, not a recommendation to trade."]
     return fit_message(head, blocks, foot)
 
@@ -500,8 +508,9 @@ OUTCOME_TEXT = {
 def monthly_message(month_first, evals, all_evals, waiting):
     """The HTML text of the monthly check, or None when no warning finished.
 
-    evals: evaluations whose exit day lies in the month; all_evals: every
-    evaluation so far; waiting: warnings of that month still without prices.
+    evals: evaluations not reported yet whose exit day lies in the month or
+    before it; all_evals: every evaluation so far; waiting: warnings of that
+    month still without prices.
     """
     s = summarize(evals)
     if not evals:
@@ -516,6 +525,9 @@ def monthly_message(month_first, evals, all_evals, waiting):
     if s["skipped"]:
         lines.append("Not counted: " + ", ".join(
             f"{n} with {OUTCOME_TEXT.get(k, k)}" for k, n in sorted(s["skipped"].items())))
+    earlier = sum(1 for e in evals if e["exit_date"] < month_first)
+    if earlier:
+        lines.append(f"Included from earlier months (not reported before): {earlier}")
     if waiting:
         lines.append(f"Still waiting for prices: {waiting}")
     if s["shorts"]:
@@ -668,11 +680,13 @@ def closes_by_ticker(rows):
 
 
 def splits_by_ticker(rows):
+    """{ticker_key: [(date, ratio)]}; a split stored by several sources counts once."""
     out = {}
     for ticker, when, split_from, split_to in rows:
         if split_from and split_to and split_from > 0 and split_to > 0:
-            out.setdefault(ticker_key(ticker), []).append((when, float(split_to) / float(split_from)))
-    return out
+            out.setdefault(ticker_key(ticker), {}).setdefault(
+                when, float(split_to) / float(split_from))
+    return {key: list(ratios.items()) for key, ratios in out.items()}
 
 
 def load_list_inputs(cursor, today):
@@ -696,7 +710,7 @@ def load_list_inputs(cursor, today):
     splits = splits_by_ticker(fetch_in(cursor, SPLITS_SQL, tickers))
     borrow = {ticker_key(r[0]): tuple(r) for r in fetch_in(cursor, BORROW_SQL, tickers, (today,))}
     first = subtract_trading_days(today, NEW_AFTER_TRADING_DAYS)
-    recent = {ticker_key(r[0]) for r in fetch(cursor, RECENT_LISTED_SQL, (first, today))}
+    recent = {ticker_key(r[0]) for r in fetch(cursor, RECENT_WARNED_SQL, (first, today))}
     return top, {"closes": closes, "massive": massive, "edgar": edgar, "splits": splits,
                  "borrow": borrow}, recent
 
@@ -773,15 +787,28 @@ def evaluate_due(today, sleep, notes):
     return count
 
 
+def utc_start(day, berlin_time):
+    """A Berlin start time as naive UTC, as stored in collector_run."""
+    return (datetime.combine(day, berlin_time, tzinfo=BERLIN)
+            .astimezone(timezone.utc).replace(tzinfo=None))
+
+
 def wait_for_inputs(today, now_berlin, sleep):
     """True when today's collection is stored (waiting for it and for the
-    16:05 borrow snapshot while they may still be running)."""
-    expected = now_berlin.time() >= COLLECTION_TIME
+    16:05 borrow snapshot while they may still be running). Only a run of the
+    latest scheduled start counts as finished: the failed 16:00 run says
+    nothing about the 18:00 fallback."""
+    started = [t for t in COLLECTION_TIMES if t <= now_berlin.time()]
+    expected = bool(started)
+    ape_since = utc_start(today, max(started, default=COLLECTION_TIMES[0]))
+    borrow_since = utc_start(today, BORROW_TIME)
     for delay in (*INPUT_WAIT_DELAYS, None):
         def check(cursor):
             collected = bool(fetch(cursor, COLLECTED_SQL, (today,)))
-            ape_done = bool(fetch(cursor, RUN_LOGGED_SQL, ("apewisdom", today)))
-            borrow_done = bool(fetch(cursor, RUN_LOGGED_SQL, ("borrow_1605", today)))
+            ape_done = bool(fetch(cursor, RUN_LOGGED_SQL,
+                                  ("apewisdom", today, ape_since)))
+            borrow_done = bool(fetch(cursor, RUN_LOGGED_SQL,
+                                     ("borrow_1605", today, borrow_since)))
             return collected, ape_done, borrow_done
         collected, ape_done, borrow_done = db_call(check, sleep, "Database read")
         if collected and borrow_done:
@@ -799,7 +826,7 @@ def build_list(today, sleep, notes):
     created = utc_now()
 
     def work(cursor):
-        stored = fetch(cursor, WARNINGS_SQL, (today, today))
+        stored = fetch(cursor, WARNINGS_SQL, (today,))
         if stored:
             return warning_dicts(stored), None
         top, inputs, recent = load_list_inputs(cursor, today)
@@ -809,7 +836,7 @@ def build_list(today, sleep, notes):
                          f"{', ...' if len(info['no_mcap']) > 15 else ''}")
         if rows and insert_rows(cursor, WARNING_INSERT_SQL, rows) is None:
             raise RuntimeError("today's list stored by another run meanwhile")
-        return (warning_dicts(fetch(cursor, WARNINGS_SQL, (today, today))) if rows else [],
+        return (warning_dicts(fetch(cursor, WARNINGS_SQL, (today,))) if rows else [],
                 len(rows))
 
     warnings, inserted = db_call(work, sleep, "Daily list")
@@ -819,13 +846,13 @@ def build_list(today, sleep, notes):
     return warnings, inserted or 0
 
 
-def send_and_record(kind, ref_date, text, late, sleep):
+def send_and_record(kind, ref_date, text, sleep):
     """Send the message and record it; False when Telegram did not take it."""
     if not send_telegram_msg(text, sleep):
         return False
     sent = utc_now()
     try:
-        db_call(lambda c: c.execute(MESSAGE_INSERT_SQL, (kind, ref_date, sent, int(late), text)),
+        db_call(lambda c: c.execute(MESSAGE_INSERT_SQL, (kind, ref_date, sent, text)),
                 sleep, "Message record")
     except Exception as exc:
         # Sent but not recorded: the next run may send it again.
@@ -833,58 +860,52 @@ def send_and_record(kind, ref_date, text, late, sleep):
     return True
 
 
-def send_daily(today, sleep, notes, problems):
-    """Send today's list and late ones of the last days if they have a new
-    ticker and were not sent yet."""
-    first = subtract_trading_days(today, LATE_SEND_TRADING_DAYS)
-
-    def load(cursor):
-        sent = {(k, d) for k, d in fetch(cursor, MESSAGES_SQL, (first,))}
-        return warning_dicts(fetch(cursor, WARNINGS_SQL, (first, today))), sent
-
-    warnings, sent = db_call(load, sleep, "Database read")
-    by_day, count = {}, 0
-    for w in warnings:
-        by_day.setdefault(w["date"], []).append(w)
-    for day in sorted(by_day):
-        members = by_day[day]
-        if ("daily", day) in sent or not any(w["is_new"] for w in members):
-            continue
-        late = day != today
-        if send_and_record("daily", day, daily_message(day, members, late), late, sleep):
-            notes.append(f"list of {day} sent{' late' if late else ''}")
-            count += 1
-        else:
-            problems.append(f"list of {day} not sent")
-    return count
+def send_daily(today, warnings, sleep, notes, problems):
+    """Send today's list if it has a new ticker and was not sent yet."""
+    if not any(w["is_new"] for w in warnings):
+        return 0
+    messages = db_call(lambda c: fetch(c, MESSAGES_SQL, ("daily",)), sleep, "Database read")
+    if today in {ref_date for ref_date, _ in messages}:
+        return 0
+    if send_and_record("daily", today, daily_message(today, warnings), sleep):
+        notes.append(f"list of {today} sent")
+        return 1
+    problems.append(f"list of {today} not sent")
+    return 0
 
 
 def send_monthly(today, sleep, notes, problems):
-    """Send the check of the month before on its first trading days."""
+    """Send the check of the month before on the first trading days of a month,
+    with the earlier evaluations no monthly message has reported yet."""
     ref = first_trading_day_of_month(today)
     if today < ref or today > add_trading_days(ref, MONTHLY_SEND_TRADING_DAYS - 1):
         return 0
     month_first, month_last = previous_month(today)
 
     def load(cursor):
-        sent = {(k, d) for k, d in fetch(cursor, MESSAGES_SQL, (ref,))}
+        messages = fetch(cursor, MESSAGES_SQL, ("monthly",))
         evals = [dict(zip(("date", "ticker", "exit_date", "outcome", "excess_pct",
-                           "borrowable", "short_ret_pct"), r))
+                           "borrowable", "short_ret_pct", "evaluated_utc"), r))
                  for r in fetch(cursor, EVALS_SQL)]
         open_rows = fetch(cursor, OPEN_WARNINGS_SQL, (today,))
-        return sent, evals, open_rows
+        return messages, evals, open_rows
 
-    sent, evals, open_rows = db_call(load, sleep, "Database read")
-    if ("monthly", ref) in sent:
+    messages, evals, open_rows = db_call(load, sleep, "Database read")
+    if ref in {ref_date for ref_date, _ in messages}:
         return 0
-    in_month = [e for e in evals if month_first <= e["exit_date"] <= month_last]
+
+    def reported(e):
+        return any(e["exit_date"] < ref_date.replace(day=1) and e["evaluated_utc"] <= sent
+                   for ref_date, sent in messages)
+
+    unreported = [e for e in evals if e["exit_date"] <= month_last and not reported(e)]
     waiting = sum(1 for r in open_rows
                   if month_first <= add_trading_days(r[0], HOLD_TRADING_DAYS) <= month_last)
-    text = monthly_message(month_first, in_month, evals, waiting)
+    text = monthly_message(month_first, unreported, evals, waiting)
     if text is None:
         notes.append(f"no warning finished in {month_first:%Y-%m}")
         return 0
-    if send_and_record("monthly", ref, text, False, sleep):
+    if send_and_record("monthly", ref, text, sleep):
         notes.append(f"check of {month_first:%Y-%m} sent")
         return 1
     problems.append(f"check of {month_first:%Y-%m} not sent")
@@ -915,10 +936,13 @@ def collect(today, now_berlin, run, sleep):
     written = evaluate_due(today, sleep, notes)
     sent = send_monthly(today, sleep, notes, problems)
     if wait_for_inputs(today, now_berlin, sleep):
-        written += build_list(today, sleep, notes)[1]
+        warnings, inserted = build_list(today, sleep, notes)
+        written += inserted
+        sent += send_daily(today, warnings, sleep, notes, problems)
     else:
-        notes.append(f"no collection for {today} yet: list not built")
-    sent += send_daily(today, sleep, notes, problems)
+        expected = now_berlin.time() >= COLLECTION_TIMES[0]
+        (problems if expected else notes).append(
+            f"no collection for {today} yet: list not built")
     # skipped: nothing new stored or sent (e.g. a second run of the day)
     status = "partial" if problems else "ok" if written or sent else "skipped"
     remark = "; ".join(problems + notes)
@@ -953,7 +977,7 @@ def main(argv=None, sleep=time.sleep, now=None):
         lock.close()
     log(message)
     # A message Telegram did not take cannot be reported there: the exit
-    # status and the run log show it, and the next run sends it.
+    # status and the run log show it, and a later run of the day sends it.
     return 1 if status == "partial" else 0
 
 
