@@ -18,6 +18,7 @@ import mysql.connector
 import requests
 
 from collectors import collector_common
+from collectors import hype_warning
 from collectors import market_data
 from collectors import market_sources
 
@@ -52,6 +53,7 @@ class FakeDb:
 
     def __init__(self, collected=None):
         self.collected = collected or {}          # {date: [tickers in rank order]}
+        self.watched = []                         # tickers of open hype warnings
         self.tables = {name: {} for name in PRIMARY_KEYS}
         self.runs = []
         self.handlers = {}
@@ -73,6 +75,8 @@ class FakeDb:
             (t,) for t in dict.fromkeys(t for ts in db.collected.values() for t in ts)])
         self.handle(mq.PRICE_DAY_STORED_SQL, lambda db, p: [
             (1,) for r in db.rows("price_daily") if (r[0], r[2]) == tuple(p)][:1])
+        self.handle(hype_warning.OPEN_WARNING_TICKERS_SQL, lambda db, p: [
+            (t,) for t in db.watched])
         self.handle(mq.TICKER_CIK_SQL, lambda db, p: sorted(
             (r[0], r[1], r[2]) for r in db.rows("ticker_cik")))
         self.handle(market_data.EDGAR_DONE_SQL, lambda db, p: [
@@ -554,6 +558,23 @@ class MarketDataMainTest(unittest.TestCase):
         self.assertEqual(self.run_prices(), 0)
         self.assertEqual({r[1] for r in self.db.rows("price_daily")}, {"SPY", "IWM"})
         self.assertEqual(self.runs("prices")[0]["status"], "skipped")
+
+    def test_tickers_of_open_hype_warnings_get_a_price_without_an_extra_call(self):
+        self.db.watched = ["AAPL"]                 # warned earlier, not collected today
+        self.assertEqual(self.run_prices(), 0)
+        self.assertEqual({r[1] for r in self.db.rows("price_daily")},
+                         {"GME", "BRK.B", "SPY", "IWM", "AAPL"})
+        grouped_calls = [c for c in self.http.calls if "/v2/aggs/grouped" in c[0]]
+        self.assertEqual(len(grouped_calls), 1)
+        self.assertIn("1 tickers of open hype warnings", self.runs("prices")[0]["remark"])
+
+    def test_without_the_hype_warning_tables_prices_still_run(self):
+        def missing(db, params):
+            raise mysql.connector.errors.ProgrammingError(
+                msg="Table 'hype_warning' doesn't exist", errno=1146)
+        self.db.handle(hype_warning.OPEN_WARNING_TICKERS_SQL, missing)
+        self.assertEqual(self.run_prices(), 0)
+        self.assertEqual(self.runs("prices")[0]["status"], "ok")
 
     def test_failed_corporate_actions_store_prices_as_partial(self):
         self.http.route("/stocks/v1/dividends", lambda u, p: FakeResponse(403, {}))

@@ -29,8 +29,9 @@ CREATE TABLE IF NOT EXISTS `apewisdom_daily` (
 -- UTC. Written with a single INSERT at the end of the run (no UPDATE needed).
 --   job:     'apewisdom' (ApeWisdom.py), 'borrow_1605' / 'borrow_2145' (borrow.py),
 --            'prices' / 'edgar' (market_data.py), 'shares' (shares.py),
---            'finra' (finra.py), 'backfill_prices' / 'backfill_mcap' /
---            'backfill_finra' (the one-time backfills)
+--            'finra' (finra.py), 'hype_warning' (hype_warning.py),
+--            'backfill_prices' / 'backfill_mcap' / 'backfill_finra' (the
+--            one-time backfills)
 --   collection_date: the collection day (Berlin), as in apewisdom_daily.Date;
 --            for 'prices', 'shares' and 'finra' the US trading/fetch day, for
 --            'edgar' the EDGAR index day, for the backfills the last day of
@@ -92,7 +93,8 @@ CREATE TABLE IF NOT EXISTS `borrow_snapshot` (
 
 -- Unadjusted day prices from Massive Grouped Daily (adjusted=false), one row
 -- per US trading day and ticker collected that day in apewisdom_daily, plus
--- SPY and IWM. Written by market_data.py (source 'massive') and
+-- SPY and IWM and the tickers of hype warnings still being checked
+-- (hype_warning_eval). Written by market_data.py (source 'massive') and
 -- backfill_prices.py (source 'massive_backfill', reconstructed = 1). Ticker is
 -- in the ApeWisdom spelling (BRK.B).
 CREATE TABLE IF NOT EXISTS `price_daily` (
@@ -268,4 +270,97 @@ CREATE TABLE IF NOT EXISTS `finra_short_interest` (
   `fetched_utc` datetime NOT NULL,
   `reconstructed` tinyint(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (`settlement_date`,`Ticker`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- ---------------------------------------------------------------------------
+-- Reddit hype warning (collectors/hype_warning.py): the daily list of Reddit
+-- top-100 nano and micro caps sent to Telegram, its check 20 trading days
+-- later and the messages sent. Rows are never updated.
+-- ---------------------------------------------------------------------------
+
+-- The daily list: one row per collection day (Berlin, as apewisdom_daily.Date,
+-- always a US trading day) and listed ticker. Only data stored before the run
+-- is used (point-in-time).
+--   bucket:        'nano' (market cap below $50M) or 'micro' ($50M to $300M)
+--   market_cap:    shares x close_price
+--   shares:        the newest known share count (shares_source 'massive' =
+--                  shares_snapshot, 'edgar' = edgar_shares, as of shares_asof),
+--                  corrected for the splits between shares_asof and close_date
+--   close_price / close_date: the newest unadjusted close before Date
+--   is_new:        1 = not on the list on any of the 20 trading days before;
+--                  only these rows are evaluated
+--   borrow_known:  1 = a 16:05 borrow_snapshot row of the ticker existed; then
+--                  borrow_in_file / borrow_available / borrow_available_capped /
+--                  borrow_fee_pct are copied from it
+CREATE TABLE IF NOT EXISTS `hype_warning` (
+  `Date` date NOT NULL,
+  `Ticker` varchar(10) NOT NULL,
+  `Name` varchar(100) DEFAULT NULL,
+  `Rank` int DEFAULT NULL,
+  `Mentions` int DEFAULT NULL,
+  `bucket` enum('nano','micro') NOT NULL,
+  `market_cap` decimal(22,2) NOT NULL,
+  `shares` bigint NOT NULL,
+  `shares_source` enum('massive','edgar') NOT NULL,
+  `shares_asof` date NOT NULL,
+  `close_price` decimal(18,6) NOT NULL,
+  `close_date` date NOT NULL,
+  `is_new` tinyint(1) NOT NULL,
+  `borrow_known` tinyint(1) NOT NULL,
+  `borrow_in_file` tinyint(1) DEFAULT NULL,
+  `borrow_available` bigint DEFAULT NULL,
+  `borrow_available_capped` tinyint(1) DEFAULT NULL,
+  `borrow_fee_pct` decimal(10,4) DEFAULT NULL,
+  `created_utc` datetime NOT NULL,
+  PRIMARY KEY (`Date`,`Ticker`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- The check of a new warning (hype_warning.is_new = 1) after 20 trading days:
+-- entry at the close of the warning day (Date), exit at the close of
+-- exit_date, price return without dividends, splits from corporate_action
+-- taken out (split_factor = new shares per old share in between).
+--   outcome:        ok, or why there is no result: delisted (no close from
+--                   last_close_date on), no_price (entry or exit close
+--                   missing), no_benchmark (IWM close missing), price_jump
+--                   (a daily move above +300% or below -75% without a known
+--                   split, a data error in the study); only 'ok' rows count
+--   ret_pct / iwm_ret_pct / excess_pct: return of the stock and of IWM over
+--                   the same days, and their difference, in %
+--   borrowable:     1 = in the IBKR file with shares available at the warning
+--   borrow_fee_avg_pct: mean 16:05 fee over the holding days (else the
+--                   warning day's fee); borrow_days: calendar days held;
+--   borrow_cost_pct: fee x days / 360; short_ret_pct: -ret_pct - borrow_cost_pct
+CREATE TABLE IF NOT EXISTS `hype_warning_eval` (
+  `Date` date NOT NULL,
+  `Ticker` varchar(10) NOT NULL,
+  `exit_date` date NOT NULL,
+  `outcome` enum('ok','delisted','no_price','no_benchmark','price_jump') NOT NULL,
+  `entry_close` decimal(18,6) DEFAULT NULL,
+  `exit_close` decimal(18,6) DEFAULT NULL,
+  `split_factor` decimal(20,8) NOT NULL DEFAULT 1,
+  `last_close_date` date DEFAULT NULL,
+  `ret_pct` decimal(14,4) DEFAULT NULL,
+  `iwm_ret_pct` decimal(14,4) DEFAULT NULL,
+  `excess_pct` decimal(14,4) DEFAULT NULL,
+  `borrowable` tinyint(1) NOT NULL,
+  `borrow_fee_avg_pct` decimal(10,4) DEFAULT NULL,
+  `borrow_days` int DEFAULT NULL,
+  `borrow_cost_pct` decimal(14,4) DEFAULT NULL,
+  `short_ret_pct` decimal(14,4) DEFAULT NULL,
+  `remark` varchar(200) DEFAULT NULL,
+  `evaluated_utc` datetime NOT NULL,
+  PRIMARY KEY (`Date`,`Ticker`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- Every hype warning message Telegram accepted: kind 'daily' (ref_date = the
+-- list's day; late = 1 when sent on a later day) or 'monthly' (ref_date = the
+-- first trading day of the month it was sent in), with its text. A message
+-- with a row here is never sent again.
+CREATE TABLE IF NOT EXISTS `hype_warning_message` (
+  `kind` enum('daily','monthly') NOT NULL,
+  `ref_date` date NOT NULL,
+  `sent_utc` datetime NOT NULL,
+  `late` tinyint(1) NOT NULL DEFAULT 0,
+  `text` text NOT NULL,
+  PRIMARY KEY (`kind`,`ref_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

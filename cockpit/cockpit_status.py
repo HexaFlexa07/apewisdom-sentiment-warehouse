@@ -63,6 +63,8 @@ EXPECTATIONS = (
                 timedelta(minutes=45), "apewisdom"),
     Expectation("borrow_1605", "Borrow data 16:05", (dtime(16, 5),), timedelta(minutes=60),
                 "borrow_1605"),
+    Expectation("hype_warning", "Hype warning", (dtime(16, 15), dtime(18, 15)),
+                timedelta(minutes=60), "hype_warning"),  # waits up to 40 min for its inputs
     Expectation("borrow_2145", "Borrow data 21:45", (dtime(21, 45),), timedelta(minutes=60),
                 "borrow_2145"),
 )

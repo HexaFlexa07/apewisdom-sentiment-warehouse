@@ -14,9 +14,9 @@ CREATE DATABASE apewisdom_database;
 ```bash
 mysql -u your_username -p apewisdom_database < schema.sql
 ```
-The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables that are missing (`collector_run`, `borrow_snapshot`, for the market data `price_daily`, `corporate_action`, `shares_snapshot`, `edgar_shares`, `ticker_cik` and `mcap_reconstructed`, and for the FINRA short data `finra_short_volume` and `finra_short_interest`). The tables are described in [database.md](database.md).
+The schema only creates tables that do not exist yet, so importing it again into an existing database does not touch the stored data. When updating an existing installation, import it again before running the new version of the scripts: it adds the tables that are missing (`collector_run`, `borrow_snapshot`, for the market data `price_daily`, `corporate_action`, `shares_snapshot`, `edgar_shares`, `ticker_cik` and `mcap_reconstructed`, for the FINRA short data `finra_short_volume` and `finra_short_interest`, and for the hype warning `hype_warning`, `hype_warning_eval` and `hype_warning_message`). The tables are described in [database.md](database.md).
 
-Recommended: instead of `root`, use a dedicated database user with only the privileges the scripts need (all collectors, the market data jobs, the FINRA job and the backfills need only `SELECT` and `INSERT` on all tables, never `UPDATE` or `DELETE`; the FastAPI backend and Grafana only `SELECT`), for example:
+Recommended: instead of `root`, use a dedicated database user with only the privileges the scripts need (all collectors, the market data jobs, the FINRA job, the hype warning and the backfills need only `SELECT` and `INSERT` on all tables, never `UPDATE` or `DELETE`; the FastAPI backend and Grafana only `SELECT`), for example:
 ```sql
 CREATE USER 'apewisdom'@'localhost' IDENTIFIED BY 'your_password';
 -- covers every table, including the market data and FINRA tables added later
@@ -59,6 +59,7 @@ Every script is started as a Python module (`python3 -m <folder>.<script>`) **fr
 | --- | --- | --- |
 | `apewisdom` | `venv/bin/python3 -m collectors.ApeWisdom` | cron 16:00 (and the optional 18:00 fallback) |
 | `borrow_1605` | `venv/bin/python3 -m collectors.borrow --slot 1605` | cron 16:05 |
+| `hype_warning` | `venv/bin/python3 -m collectors.hype_warning` | cron 16:15 and 18:15 |
 | `borrow_2145` | `venv/bin/python3 -m collectors.borrow --slot 2145` | cron 21:45 |
 | `finra` | `venv/bin/python3 -m collectors.finra` | cron 02:20 |
 | `prices`, `edgar` | `venv/bin/python3 -m collectors.market_data [--date YYYY-MM-DD]` | cron 02:30 |
@@ -85,6 +86,12 @@ Add the borrow snapshot (see [Borrow Snapshot](collectors.md#borrow-snapshot)) a
 ```text
 5 16 * * * cd /<your_project_path> && venv/bin/python3 -m collectors.borrow --slot 1605 >> cron.log 2>&1
 45 21 * * * cd /<your_project_path> && venv/bin/python3 -m collectors.borrow --slot 2145 >> cron.log 2>&1
+```
+
+Add the hype warning (see [Hype Warning](collectors.md#hype-warning)) at 16:15, after the borrow snapshot, and at 18:15, after the optional fallback collection (a list that is sent already is never sent again):
+```text
+15 16 * * * cd /<your_project_path> && venv/bin/python3 -m collectors.hype_warning >> cron.log 2>&1
+15 18 * * * cd /<your_project_path> && venv/bin/python3 -m collectors.hype_warning >> cron.log 2>&1
 ```
 
 Add the market data jobs (see [Market Data](collectors.md#market-data)) at 02:30 and 02:40 Berlin time, after Massive publishes the US day (20:15 New York time) and around the 03:00 backup, and the FINRA short data job (see [FINRA Short Data](collectors.md#finra-short-data)) before them at 02:20:
