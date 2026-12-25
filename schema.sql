@@ -328,7 +328,9 @@ CREATE TABLE IF NOT EXISTS `hype_warning` (
 --                   the study); only 'ok' rows count
 --   ret_pct / iwm_ret_pct / excess_pct: return of the stock and of IWM over
 --                   the same days, and their difference, in %
---   borrowable:     1 = in the IBKR file with shares available at the warning
+--   borrowable:     1 = in the IBKR file with shares available at the warning;
+--                   0 = not, or not known (see hype_warning.borrow_known and
+--                   borrow_available)
 --   borrow_fee_avg_pct: mean 16:05 fee over the holding days (else the
 --                   warning day's fee); borrow_days: calendar days held;
 --   borrow_cost_pct: fee x days / 360; short_ret_pct: -ret_pct - borrow_cost_pct
