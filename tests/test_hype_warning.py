@@ -185,7 +185,9 @@ class FakeCursor:
         match = IN_RE.search(sql)
         if match:
             n = match.group(1).count("%s")
-            ins, params = set(params[:n]), params[n:]
+            before = sql[:match.start()].count("%s")
+            ins = set(params[before:before + n])
+            params = (*params[:before], *params[before + n:])
             sql = IN_RE.sub("IN ({})", sql)
         if sql not in db.handlers:
             raise AssertionError(f"unexpected SQL: {sql}")
