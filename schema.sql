@@ -320,18 +320,21 @@ CREATE TABLE IF NOT EXISTS `hype_warning` (
 -- trading days: entry at the close of the warning day (Date), exit at the
 -- close of exit_date, price return without dividends, splits from
 -- corporate_action taken out (split_factor = new shares per old share in
--- between), compared with SPY (the S&P 500) over the same days.
---   outcome:        counted: ok, or last_close (no close on exit_date: the
---                   stock stopped trading or was delisted, its last close on
---                   last_close_date is the exit); not counted: missing_split
---                   (a jump that looks like a split missing in corporate_action:
---                   a usual split ratio without a jump in dollar volume; a
---                   jump with a volume jump, e.g. a squeeze, is a real move),
---                   no_price (no close on the warning day or none after it),
---                   no_benchmark (SPY close missing); remark says why
+-- between), compared with SPY (the S&P 500) from Date to exit_date.
+--   outcome:        counted: ok, or last_close (no close on exit_date: its
+--                   last close before it, on last_close_date, is the exit;
+--                   remark says whether the stock stopped trading or was
+--                   delisted, i.e. has no close after exit_date, or traded
+--                   again later); not counted: missing_split (an upward jump
+--                   of x1.8 or more without a known split and without a jump
+--                   in dollar volume: a reverse split missing in
+--                   corporate_action; falls and jumps with a volume jump,
+--                   e.g. a squeeze, are real moves), no_price (no close on the
+--                   warning day, or none after it; remark says which),
+--                   no_benchmark (SPY close missing)
 --   exit_close:     the close used as exit (on exit_date, or on last_close_date)
---   ret_pct / spy_ret_pct / excess_pct: return of the stock and of SPY over
---                   the same days, and their difference, in %
+--   ret_pct / spy_ret_pct / excess_pct: return of the stock (to exit_close)
+--                   and of SPY (to exit_date), and their difference, in %
 CREATE TABLE IF NOT EXISTS `hype_warning_eval` (
   `Date` date NOT NULL,
   `Ticker` varchar(10) NOT NULL,

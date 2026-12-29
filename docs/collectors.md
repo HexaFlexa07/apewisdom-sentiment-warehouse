@@ -89,11 +89,11 @@ Example of the monthly check:
 Warnings finished (20 trading days after the warning): 5, counted: 4
 Did worse than the S&P 500: 2 of 4 (50 %)
 Difference to the S&P 500: median −5.0 points, mean +60.1 points
-Counted with their last close (stopped trading or delisted): GONE (last close 2026-12-11)
-Not counted: SPLT (looks like a split missing in the data)
+Counted with their last close before the exit day: GONE (stopped trading or delisted, last close 2026-12-11)
+Not counted: SPLT (looks like a reverse split missing in the data)
 Too few to conclude anything (fewer than 20 counted).
 Since the start: 5 finished, 4 counted; 50 % did worse than the S&P 500, median −5.0 points
-Price returns without dividends, against SPY over the same days.
+Price returns without dividends; SPY from the warning day to the exit day, a stock counted with its last close only to that close.
 ```
 
 ### The daily list (16:15, again at 18:15)
@@ -113,15 +113,15 @@ Timing: the run is scheduled at 16:15 and waits (checking every 2 minutes, up to
 Every message Telegram accepted is stored in `hype_warning_message`; a list with a row there is not sent again, so a second run on the same day (cron, the Pi-Cockpit button or a terminal) sends nothing (run status `skipped`). If Telegram does not take the message, the run is `partial` (exit status 1, shown in the Pi-Cockpit) and a later run of the same day (18:15) sends it. If Telegram took the message but it could not be stored (database down), the run is `partial` too, with the remark "sent but not recorded": a later run that day sends it again, and without one the list counts as not sent, so its stocks stay new and are not checked. A list is never sent on a later day: its stocks stay new, so the next day's list names them again. The warning is a normal message with a sound; the backup file is sent silently (see [backup.md](backup.md)), and failure messages of all jobs keep their sound. A failed run sends a failure message.
 
 ### The check after 20 trading days, and the monthly message
-Every new warning (`is_new` = 1) of a list that was sent is checked once its 20 trading days are over (`hype_warning_eval`): entry at the close of the warning day, exit at the close 20 trading days later, the price return with the splits of `corporate_action` taken out, compared with SPY (the S&P 500) over the same days (`excess_pct`), the same comparison as the look back in the daily message. Dividends are not included. Whether a stock was borrowable at the warning, and at what fee, stays stored with the warning in `hype_warning`.
+Every new warning (`is_new` = 1) of a list that was sent is checked once its 20 trading days are over (`hype_warning_eval`): entry at the close of the warning day, exit at the close 20 trading days later, the price return with the splits of `corporate_action` taken out, compared with SPY (the S&P 500) from the warning day to the exit day (`excess_pct`), the same comparison as the look back in the daily message. Dividends are not included. Whether a stock was borrowable at the warning, and at what fee, stays stored with the warning in `hype_warning`.
 
-So that every check has its prices and borrow rows even when the ticker is no longer collected, the nightly prices job (`market_data.py`) stores the prices of the tickers whose check is still open, taken from the same Grouped Daily download, and the borrow job (`borrow.py`, both slots) stores their IBKR rows from the same file (no extra download or API call; both work as before while the hype warning tables do not exist).
+So that every check has its prices even when the ticker is no longer collected, the nightly prices job (`market_data.py`) stores the prices of the tickers whose check is still open, taken from the same Grouped Daily download (no extra API call). The borrow job (`borrow.py`, both slots) also stores their IBKR rows from the same file for their 20 trading days: this borrow fee history cannot be fetched later, so it is collected for later analysis; no code reads it yet, and the check does not need it. That lookup never stops or shortens the borrow snapshot: a missing hype warning table or any error there only means no extra tickers (and a note in the run remark).
 
 Extreme outcomes are not dropped, and missing data is never counted as a hit. If the exit close or SPY's close is still missing, the check waits up to 5 trading days after the exit day for a late price, then:
-- **counted** (`ok`): the exit close is there. A big jump from one available close to the next (a factor of 1.8 or more, split-corrected) counts as a real move, for example a squeeze;
-- **counted with the last close** (`last_close`): the stock has no close on the exit day because it stopped trading or was delisted; its last close is the exit (named in the monthly message with that day);
-- **not counted** (`missing_split`): a jump that looks like a split missing in `corporate_action`: a ratio within 10 % of a usual split factor (2, 3, 4, 5, 10, 20, 50, ...) and no jump in dollar volume (at most 3 times the median of the up to 10 closes before it; a real squeeze multiplies the volume, a missing split leaves the dollar volume about the same). The constants are at the top of the script;
-- **not counted** (`no_price`, `no_benchmark`): no close on the warning day or none after it, or no SPY close.
+- **counted** (`ok`): the exit close is there. Falls always count as real moves, however large; an upward jump counts too unless it looks like a missing split (below), for example a squeeze;
+- **counted with the last close** (`last_close`): the stock has no close on the exit day; its last close before it is the exit, and SPY still runs to the exit day. The monthly message names it as "stopped trading or delisted" when there is no close after the exit day either, else as "no close on the exit day" (for example a day without trades, or a price missing in the data);
+- **not counted** (`missing_split`): an upward jump from one available close to the next of x1.8 or more (split-corrected) without a jump in dollar volume (at most 3 times the median of the up to 10 closes before it): a reverse split missing in `corporate_action`. Reverse splits are common below $50M, forward splits very rare, so falls are never taken for a split. A real squeeze multiplies the dollar volume; a missing reverse split leaves it about the same (price x factor, shares / factor). The constants are at the top of the script;
+- **not counted** (`no_price`, `no_benchmark`): no close on the warning day, or none after it, or no SPY close.
 
 Every stock that is not counted is named in the monthly message with its reason.
 

@@ -254,8 +254,7 @@ def wanted_tickers(collected, watched=()):
 
 def load_tickers(day, slot):
     """(tickers collected on day, whether the slot is stored for day already,
-    whether a collector run for day has finished, tickers of open hype warning
-    checks)."""
+    whether a collector run for day has finished)."""
     db = connect_db()
     try:
         cursor = db.cursor()
@@ -265,23 +264,37 @@ def load_tickers(day, slot):
         stored = bool(cursor.fetchall())
         cursor.execute(COLLECTOR_DONE_SQL, (day,))
         collector_done = bool(cursor.fetchall())
-        # Empty while the hype warning tables do not exist yet.
-        watched = open_warning_tickers(cursor, day)
-        return collected, stored, collector_done, watched
+        return collected, stored, collector_done
     finally:
         close_quietly(db)
 
 
+def load_watched(day):
+    """(tickers of open hype warning checks, note or None). Their IBKR rows are
+    kept for later analysis only, so this lookup never stops, delays or
+    shortens the snapshot: one attempt on its own connection, and any error
+    (also a missing hype warning table) only gives no extra tickers and a note."""
+    db = None
+    try:
+        db = connect_db()
+        return open_warning_tickers(db.cursor(), day), None
+    except Exception as exc:
+        log(f"Open hype warning checks not read: {short_reason(exc)}")
+        return [], f"open hype warning checks not read: {short_reason(exc, 100)}"
+    finally:
+        if db is not None:
+            close_quietly(db)
+
+
 def wait_for_tickers(day, slot, sleep):
-    """(collected tickers, slot stored, tickers of open hype warning checks),
-    waiting while the day's collector run may still be busy and the slot is not
-    stored yet."""
+    """(collected tickers, slot stored), waiting while the day's collector run
+    may still be busy and the slot is not stored yet."""
     for delay in (*COLLECTOR_WAIT_DELAYS, None):
-        collected, stored, collector_done, watched = retry(
+        collected, stored, collector_done = retry(
             lambda: load_tickers(day, slot), DB_RETRY_DELAYS, is_transient_db_error,
             "Database read", sleep)
         if stored or collected or collector_done or delay is None:
-            return collected, stored, watched
+            return collected, stored
         log(f"No tickers for {day} yet and the collector run has not finished; "
             f"checking again in {delay}s")
         sleep(delay)
@@ -322,12 +335,13 @@ def write_snapshot(rows, run):
 
 def collect(day, slot, run, sleep):
     """Store the slot's snapshot; returns the log line describing the outcome."""
-    collected, stored, watched = wait_for_tickers(day, slot, sleep)
+    collected, stored = wait_for_tickers(day, slot, sleep)
     if stored:
         record_run({**run, "end_utc": utc_now(), "status": "skipped",
                     "remark": "slot already stored"})
         return f"Slot {slot} for {day} is already stored; nothing to do."
 
+    watched, watched_note = load_watched(day)
     ibkr = retry(download_file, DOWNLOAD_RETRY_DELAYS, is_transient_download_error,
                  "IBKR download", sleep)
     fetched_utc = utc_now()
@@ -344,6 +358,8 @@ def collect(day, slot, run, sleep):
         notes.append(f"no ApeWisdom tickers for {day}, benchmarks and open checks only")
     if watched:
         notes.append(f"{len(watched)} tickers of open hype warning checks")
+    if watched_note:
+        notes.append(watched_note)
     run.update(status=status, end_utc=fetched_utc, source_timestamp=ibkr["bof"],
                remark="; ".join(notes))
     count = retry(lambda: write_snapshot(rows, run), DB_RETRY_DELAYS,

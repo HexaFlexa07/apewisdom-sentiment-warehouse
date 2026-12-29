@@ -350,34 +350,49 @@ class DailyMessageTest(unittest.TestCase):
 
 class MonthlyMessageTest(unittest.TestCase):
     def ev(self, excess, outcome="ok", ticker="TINY", exit_date=date(2026, 12, 15),
-           last_close=None):
+           last_close=None, remark=None):
         return {"ticker": ticker, "exit_date": exit_date, "outcome": outcome,
                 "excess_pct": None if excess is None else Decimal(str(excess)),
-                "last_close_date": last_close, "remark": None}
+                "last_close_date": last_close, "remark": remark}
 
     def test_no_finished_warning_no_message(self):
         self.assertIsNone(hw.monthly_message(date(2026, 12, 1), [], [], 0))
 
     def test_figures_against_the_s_and_p_500_and_small_sample(self):
         evals = [self.ev(-20, ticker="AAA"), self.ev(-5, ticker="BBB"), self.ev(10, ticker="CCC"),
-                 self.ev(-60, "last_close", "GONE", last_close=date(2026, 12, 3)),
-                 self.ev(None, "missing_split", "SPLT"), self.ev(None, "no_price", "NOPR")]
+                 self.ev(-60, "last_close", "GONE", last_close=date(2026, 12, 3),
+                         remark="no close on the exit day; last close 2026-12-03 used "
+                                "(stopped trading or delisted)"),
+                 self.ev(None, "missing_split", "SPLT"),
+                 self.ev(None, "no_price", "NOPR", remark="no close after the warning day"),
+                 self.ev(None, "no_price", "NOEN", remark="no close on the warning day 2026-11-13")]
         text = hw.monthly_message(date(2026, 12, 1), evals, evals, 1)
         self.assertIn("check of December 2026", text)
-        self.assertIn("Warnings finished (20 trading days after the warning): 6, counted: 4", text)
+        self.assertIn("Warnings finished (20 trading days after the warning): 7, counted: 4", text)
         self.assertIn("Did worse than the S&amp;P 500: 3 of 4 (75 %)", text)
         self.assertIn("Difference to the S&amp;P 500: median \u221212.5 points, "
                       "mean \u221218.8 points", text)
-        self.assertIn("Counted with their last close (stopped trading or delisted): "
-                      "GONE (last close 2026-12-03)", text)
-        self.assertIn("Not counted: SPLT (looks like a split missing in the data), "
-                      "NOPR (no close after the warning day)", text)
+        self.assertIn("Counted with their last close before the exit day: "
+                      "GONE (stopped trading or delisted, last close 2026-12-03)", text)
+        self.assertIn("Not counted: SPLT (looks like a reverse split missing in the data), "
+                      "NOPR (no close after the warning day), "
+                      "NOEN (no close on the warning day)", text)
+        self.assertIn("SPY from the warning day to the exit day, "
+                      "a stock counted with its last close only to that close.", text)
         self.assertIn("Still waiting for prices: 1", text)
         self.assertIn("Too few to conclude anything (fewer than 20 counted).", text)
         self.assertNotIn("IWM", text)
         self.assertNotIn("short", text.lower())
         self.assertNotIn("orrow", text)
         self.assertNotIn("earlier months", text)
+
+    def test_missing_exit_close_of_a_stock_that_traded_again_is_not_called_delisted(self):
+        evals = [self.ev(-3, "last_close", "GAP", last_close=date(2026, 12, 14),
+                         remark="no close on the exit day; last close 2026-12-14 used "
+                                "(traded again later)")]
+        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
+        self.assertIn("GAP (no close on the exit day, last close 2026-12-14)", text)
+        self.assertNotIn("delisted", text)
 
     def test_since_the_start(self):
         evals = [self.ev(-20), self.ev(5), self.ev(None, "missing_split")]
@@ -473,12 +488,27 @@ class EvaluateTest(unittest.TestCase):
         known = self.evaluate(prices, splits=[(date(2026, 11, 16), 0.1)])
         self.assertEqual((known["outcome"], known["ret_pct"]), ("ok", Decimal("0.0")))
 
-    def test_jump_at_an_unusual_ratio_is_a_real_move(self):
-        prices = series(ENTRY, EXIT, 2, 100_000)
-        set_from(prices, date(2026, 11, 16), 0.28, 1_000)      # -86 % (1/7.1): no usual split
+    def test_falls_always_count_also_without_a_volume_jump(self):
+        # the traced cases: $4 on 5M shares, then $2 on 12M or $1 on 50M shares
+        for close, volume, ret in ((2.0, 12_000_000, "-50.0"), (1.0, 50_000_000, "-75.0"),
+                                   (2.0, 100, "-50.0"), (0.4, 100, "-90.0")):
+            with self.subTest(close=close, volume=volume):
+                self.before = series(hw.subtract_trading_days(ENTRY, 10),
+                                     hw.subtract_trading_days(ENTRY, 1), 4, 5_000_000)
+                prices = series(ENTRY, EXIT, 4, 5_000_000)
+                set_from(prices, date(2026, 11, 16), close, volume)
+                row = self.evaluate(prices)
+                self.assertEqual(row["outcome"], "ok")
+                self.assertEqual(row["ret_pct"], Decimal(ret))
+
+    def test_missing_reverse_split_on_a_falling_day_is_not_counted(self):
+        # 1-for-10 reverse split missing in corporate_action, and the stock also
+        # fell 28 % that day: x7.2, dollar volume about the same
+        prices = series(ENTRY, EXIT, 1.0, 1_000_000)
+        set_from(prices, date(2026, 11, 16), 7.2, 100_000)
         row = self.evaluate(prices)
-        self.assertEqual(row["outcome"], "ok")
-        self.assertEqual(row["ret_pct"], Decimal("-86.0"))
+        self.assertEqual((row["outcome"], row["excess_pct"]), ("missing_split", None))
+        self.assertIn("x7.2 without a known split", row["remark"])
 
     def test_jump_across_days_without_a_close_is_checked_with_the_splits_in_between(self):
         prices = series(ENTRY, EXIT, 2, 100_000)
@@ -501,7 +531,7 @@ class EvaluateTest(unittest.TestCase):
                          (date(2026, 11, 20), Decimal("0.5")))
         self.assertEqual(row["ret_pct"], Decimal("-75.0"))
         self.assertEqual(row["excess_pct"], Decimal("-80.0"))   # SPY to the exit day
-        self.assertIn("last close 2026-11-20 used", row["remark"])
+        self.assertIn("last close 2026-11-20 used (stopped trading or delisted)", row["remark"])
 
     def test_exit_close_missing_with_later_prices_uses_the_last_close_before(self):
         prices = series(ENTRY, EXIT + timedelta(days=10), 2)
@@ -509,6 +539,8 @@ class EvaluateTest(unittest.TestCase):
         row = self.evaluate(prices, today=self.late)
         self.assertEqual((row["outcome"], row["last_close_date"]),
                          ("last_close", date(2026, 11, 30)))
+        self.assertIn("(traded again later)", row["remark"])
+        self.assertNotIn("delisted", row["remark"])
 
     def test_no_close_after_the_warning_day_is_not_counted(self):
         prices = series(ENTRY, ENTRY, 2)
@@ -518,21 +550,15 @@ class EvaluateTest(unittest.TestCase):
     def test_missing_entry_close(self):
         prices = series(ENTRY, EXIT, 2)
         del prices[ENTRY]
-        self.assertEqual(self.evaluate(prices, today=self.late)["outcome"], "no_price")
+        row = self.evaluate(prices, today=self.late)
+        self.assertEqual(row["outcome"], "no_price")
+        self.assertTrue(row["remark"].startswith("no close on the warning day"))
 
     def test_missing_benchmark(self):
         del self.spy[EXIT]
         self.assertIsNone(self.evaluate(series(ENTRY, EXIT, 2)))
         self.assertEqual(self.evaluate(series(ENTRY, EXIT, 2), today=self.late)["outcome"],
                          "no_benchmark")
-
-    def test_usual_split_ratios(self):
-        for ratio in (2, 0.5, 10, 0.1, 0.05, 1 / 30, 9.3):
-            with self.subTest(ratio=ratio):
-                self.assertTrue(hw.usual_split(ratio))
-        for ratio in (7, 1 / 7, 0.14, 13.6, 2.4):
-            with self.subTest(ratio=ratio):
-                self.assertFalse(hw.usual_split(ratio))
 
 
 # --------------------------------------------------------------------------
@@ -902,8 +928,8 @@ class RunTest(unittest.TestCase):
         (_, february) = self.monthly_texts()
         self.assertIn("check of January 2027", february)
         self.assertIn("Warnings finished (20 trading days after the warning): 1, counted: 1", february)
-        self.assertIn("Counted with their last close (stopped trading or delisted): "
-                      "GONE (last close 2026-12-11)", february)
+        self.assertIn("Counted with their last close before the exit day: "
+                      "GONE (stopped trading or delisted, last close 2026-12-11)", february)
         self.assertIn("Included from earlier months (not reported before): 1", february)
 
         self.assertEqual(self.run_at(2027, 3, 1, 15, 15), 0)

@@ -191,6 +191,8 @@ class FakeCursor:
             if db.watched is None:
                 raise mysql.connector.errors.ProgrammingError(
                     msg="Table 'apewisdom_database.hype_warning' doesn't exist", errno=1146)
+            if isinstance(db.watched, Exception):
+                raise db.watched
             self.result = [(t,) for t in db.watched]
         elif sql.startswith("INSERT INTO borrow_snapshot"):
             if len(values[1]) > 10:
@@ -264,6 +266,21 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(set(self.stored()), {"GME", "BRK.B", "AIRE", "SPY", "IWM"})
         self.assertEqual(self.db.runs[-1]["status"], "ok")
+
+    def test_any_error_of_the_open_check_lookup_never_stops_the_snapshot(self):
+        for error in (mysql.connector.errors.OperationalError(msg="Lost connection", errno=2013),
+                      mysql.connector.errors.ProgrammingError(msg="Unknown column", errno=1054),
+                      RuntimeError("unexpected")):
+            with self.subTest(error=type(error).__name__):
+                self.db.snapshot, self.db.runs, self.sleeps[:] = {}, [], []
+                self.db.watched = error
+                self.assertEqual(self.run_main(), 0)
+                self.assertEqual(set(self.stored()), {"GME", "BRK.B", "AIRE", "SPY", "IWM"})
+                (run,) = self.db.runs
+                self.assertEqual(run["status"], "ok")
+                self.assertIn("open hype warning checks not read", run["remark"])
+                self.assertEqual(self.sleeps, [])            # not retried, nothing waited for
+                self.post.assert_not_called()
 
     def test_stored_slot_is_not_downloaded_again(self):
         self.assertEqual(self.run_main(), 0)

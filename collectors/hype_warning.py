@@ -12,10 +12,11 @@ skipped run. One run:
 
 1. Checks every warning whose 20 trading days are over: entry is the close of
    the warning day, exit the close 20 trading days later (splits from
-   corporate_action taken out), compared with SPY over the same days. A stock
-   that stopped trading before the exit day counts with its last close and is
-   named; a jump that looks like a split missing in the data, and a stock
-   without any close after the warning day, are not counted and are named.
+   corporate_action taken out), compared with SPY over the same days. Falls
+   always count. A stock without a close on the exit day counts with its last
+   close before it and is named; an upward jump that looks like a reverse
+   split missing in the data, and a stock without a close on the warning day
+   or after it, are not counted and are named.
 2. On the first trading days of a month sends the result of the warnings that
    finished in the month before, and of earlier ones that no monthly message
    has reported yet (no message when there are none).
@@ -127,17 +128,15 @@ HOLD_TRADING_DAYS = 20
 # Exit or benchmark price still missing this many trading days after the exit
 # day: the warning is checked with what is there (last close, or no result).
 PRICE_GRACE_TRADING_DAYS = 5
-# A move from one available close to the next (split-corrected) of at least
-# this factor up or down is examined. It counts as a real move unless it looks
-# like a split missing in corporate_action: a ratio within SPLIT_TOLERANCE of a
-# usual split factor and no jump in dollar volume (at most VOLUME_JUMP times the
-# median of the up to VOLUME_DAYS closes before it; unknown volume counts as no
-# jump). A real squeeze multiplies the dollar volume; a missing split leaves it
-# about the same (price x factor, shares / factor).
+# Falls always count as real moves. Only an upward move from one available
+# close to the next (split-corrected) of at least JUMP_FACTOR can be a reverse
+# split missing in corporate_action (reverse splits are common below $50M,
+# forward splits very rare). Dollar volume alone decides: a real squeeze
+# multiplies it, a missing split leaves it about the same (price x factor,
+# shares / factor). No jump in dollar volume (at most VOLUME_JUMP times the
+# median of the up to VOLUME_DAYS closes before it; unknown volume counts as
+# no jump) means a missing split.
 JUMP_FACTOR = 1.8
-USUAL_SPLITS = (2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 35, 40, 50, 60, 75, 80, 100,
-                150, 200, 250, 300, 400, 500, 1000)
-SPLIT_TOLERANCE = 0.1
 VOLUME_JUMP = 3.0
 VOLUME_DAYS = 10
 # Closes before the warning day read for the volume comparison.
@@ -484,11 +483,27 @@ def fit_message(head, lines, foot):
 
 
 COUNTED = ("ok", "last_close")
-NOT_COUNTED_TEXT = {
-    "missing_split": "looks like a split missing in the data",
-    "no_price": "no close after the warning day",
-    "no_benchmark": "no S&P 500 (SPY) close",
-}
+NOT_COUNTED = ("missing_split", "no_price", "no_benchmark")
+# Start of the remark evaluate() stores for a missing close on the warning day,
+# and for a stock without any close after the exit day.
+NO_ENTRY_REMARK = "no close on the warning day"
+STOPPED_REMARK = "stopped trading or delisted"
+
+
+def reason(e):
+    """Why a warning is not counted, or how its exit was taken, in words."""
+    remark = e.get("remark") or ""
+    if e["outcome"] == "missing_split":
+        return "looks like a reverse split missing in the data"
+    if e["outcome"] == "no_price":
+        return (NO_ENTRY_REMARK if remark.startswith(NO_ENTRY_REMARK)
+                else "no close after the warning day")
+    if e["outcome"] == "no_benchmark":
+        return "no S&P 500 (SPY) close"
+    if e["outcome"] == "last_close":
+        why = STOPPED_REMARK if STOPPED_REMARK in remark else "no close on the exit day"
+        return f"{why}, last close {e['last_close_date']}"
+    return e["outcome"]
 
 
 def summarize(evals):
@@ -524,11 +539,10 @@ def monthly_message(month_first, evals, all_evals, waiting):
                      f"({fmt_pct(100 * s['behind'] / s['n'], 0)} %)")
         lines.append(f"Difference to the S&amp;P 500: median {fmt_pct(s['median'], 1, True)} "
                      f"points, mean {fmt_pct(s['mean'], 1, True)} points")
-    last = named(evals, ("last_close",), lambda e: f"last close {e['last_close_date']}")
+    last = named(evals, ("last_close",), reason)
     if last:
-        lines.append(f"Counted with their last close (stopped trading or delisted): {last}")
-    skipped = named(evals, tuple(NOT_COUNTED_TEXT),
-                    lambda e: NOT_COUNTED_TEXT.get(e["outcome"], e["outcome"]))
+        lines.append(f"Counted with their last close before the exit day: {last}")
+    skipped = named(evals, NOT_COUNTED, reason)
     if skipped:
         lines.append(f"Not counted: {skipped}")
     earlier = sum(1 for e in evals if e["exit_date"] < month_first)
@@ -543,19 +557,14 @@ def monthly_message(month_first, evals, all_evals, waiting):
         lines.append(f"Since the start: {len(all_evals)} finished, {total['n']} counted; "
                      f"{fmt_pct(100 * total['behind'] / total['n'], 0)} % did worse than "
                      f"the S&amp;P 500, median {fmt_pct(total['median'], 1, True)} points")
-    lines.append("Price returns without dividends, against SPY over the same days.")
+    lines.append("Price returns without dividends; SPY from the warning day to the exit day, "
+                 "a stock counted with its last close only to that close.")
     return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
 # Evaluation (pure functions)
 # --------------------------------------------------------------------------
-
-def usual_split(ratio):
-    """True when ratio (or its inverse) is within SPLIT_TOLERANCE of a usual split."""
-    size = ratio if ratio >= 1 else 1 / ratio
-    return any(abs(math.log(size / f)) < math.log(1 + SPLIT_TOLERANCE) for f in USUAL_SPLITS)
-
 
 def dollar_volume(prices, day):
     close, volume = prices.get(day, (None, None))
@@ -565,14 +574,15 @@ def dollar_volume(prices, day):
 
 
 def missing_split(prices, splits, days):
-    """(prev, cur, ratio) of the first jump in days (the dates with a close,
-    ascending) that looks like a split missing in corporate_action, or None.
-    prices: {date: (close, volume)}, also of the days before the warning."""
+    """(prev, cur, ratio) of the first upward jump in days (the dates with a
+    close, ascending) that looks like a reverse split missing in
+    corporate_action, or None. Falls never do. prices: {date: (close, volume)},
+    also of the days before the warning."""
     for i in range(1, len(days)):
         prev, cur = days[i - 1], days[i]
         ratio = (float(prices[cur][0]) * split_factor(splits, prev, cur)
                  / float(prices[prev][0]))
-        if 1 / JUMP_FACTOR < ratio < JUMP_FACTOR or not usual_split(ratio):
+        if ratio < JUMP_FACTOR:
             continue
         before = [v for v in (dollar_volume(prices, d) for d in sorted(prices) if d < cur)
                   if v is not None][-VOLUME_DAYS:]
@@ -615,7 +625,7 @@ def evaluate(warning, today, prices, spy, splits, evaluated_utc):
     if entry is None:
         if not overdue:
             return None
-        return row("no_price", f"no close on the warning day {entry_day}")
+        return row("no_price", f"{NO_ENTRY_REMARK} {entry_day}")
     if last_close_day == entry_day:
         return row("no_price", "no close after the warning day", entry=entry)
     jump = missing_split(prices, splits, held)
@@ -630,8 +640,9 @@ def evaluate(warning, today, prices, spy, splits, evaluated_utc):
     values = {"entry": entry, "exit": exit_, "factor": factor,
               "ret": pct(ret), "spy_ret": pct(spy_ret), "excess": pct(ret - spy_ret)}
     if last_close_day < exit_day:
+        later = any(d > exit_day for d in prices)
         return row("last_close", f"no close on the exit day; last close {last_close_day} "
-                   "used (stopped trading or delisted)", **values)
+                   f"used ({'traded again later' if later else STOPPED_REMARK})", **values)
     return row("ok", None, **values)
 
 
