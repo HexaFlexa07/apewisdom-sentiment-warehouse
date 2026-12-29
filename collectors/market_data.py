@@ -179,7 +179,7 @@ def collect_prices(day, reconstructed, client, sleep):
         notes.append(f"{len(watched)} tickers of open hype warnings")
     if not collected:
         status = "skipped"
-        notes.append(f"no ApeWisdom tickers for {day}, benchmarks only")
+        notes.append(f"no ApeWisdom tickers for {day}, benchmarks and open checks only")
     elif not prices:
         status = "partial"
         notes.append("no collected ticker found in Grouped Daily")
