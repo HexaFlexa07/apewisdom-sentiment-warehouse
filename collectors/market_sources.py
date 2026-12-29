@@ -414,6 +414,20 @@ def is_transient_sec_error(exc):
     return is_transient_massive_error(exc)
 
 
+def is_missing_sec_file(resp):
+    """True if SEC answered that the file does not exist: a 404, or the 403
+    with an S3 AccessDenied XML body that www.sec.gov sends for a missing
+    archive file (holiday, not published yet, quarter directory not created
+    yet). A 403 with an HTML page is SEC refusing the client (request rate,
+    undeclared user agent) and stays an error."""
+    if resp.status_code == 404:
+        return True
+    if resp.status_code != 403:
+        return False
+    content_type = resp.headers.get("content-type", "")
+    return "xml" in content_type.lower() and b"<Code>AccessDenied</Code>" in (resp.content or b"")
+
+
 class SecClient:
     def __init__(self, sleep=time.sleep, session=None):
         self.sleep = sleep
@@ -425,12 +439,14 @@ class SecClient:
         self.sleep(SEC_MIN_INTERVAL)
         self.requests += 1
         resp = self.session.get(url, headers=self.headers, timeout=HTTP_TIMEOUT)
-        if allow_404 and resp.status_code == 404:
+        if allow_404 and is_missing_sec_file(resp):
             return None
         resp.raise_for_status()
         return resp
 
     def get(self, url, allow_404=False, label="SEC"):
+        """The response; with allow_404, None if the file does not exist
+        (see is_missing_sec_file)."""
         return retry(lambda: self._get_once(url, allow_404), SEC_RETRY_DELAYS,
                      is_transient_sec_error, label, self.sleep)
 
