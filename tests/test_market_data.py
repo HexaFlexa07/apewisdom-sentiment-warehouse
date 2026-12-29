@@ -71,6 +71,10 @@ class FakeDb:
     def add_default_handlers(self):
         mq = market_sources
         self.handle(mq.DAY_TICKERS_SQL, lambda db, p: [(t,) for t in db.collected.get(p[0], [])])
+        # Rank = position in the day's list.
+        self.handle(mq.TOP_TICKERS_SQL, lambda db, p: [(t,) for t in sorted({
+            t for d, ts in db.collected.items() if p[1] <= d <= p[2]
+            for rank, t in enumerate(ts, 1) if rank <= p[0]})])
         self.handle(mq.ALL_TICKERS_SQL, lambda db, p: [
             (t,) for t in dict.fromkeys(t for ts in db.collected.values() for t in ts)])
         self.handle(mq.PRICE_DAY_STORED_SQL, lambda db, p: [
@@ -524,7 +528,8 @@ class MarketDataMainTest(unittest.TestCase):
         self.assertEqual(actions, {("KO", "split"), ("GME", "dividend")})
         (run,) = self.runs("prices")
         self.assertEqual((run["status"], run["collection_date"], run["rows_written"]), ("ok", DAY, 6))
-        self.assertIn("4 of 5 tickers with a price", run["remark"])
+        # KO, in the top 100 the day before, is wanted too (no price in this Grouped Daily)
+        self.assertIn("4 of 6 tickers with a price", run["remark"])
         self.post.assert_not_called()      # Telegram only on failure
 
     def test_stored_day_is_not_fetched_again(self):
@@ -582,6 +587,18 @@ class MarketDataMainTest(unittest.TestCase):
         grouped_calls = [c for c in self.http.calls if "/v2/aggs/grouped" in c[0]]
         self.assertEqual(len(grouped_calls), 1)
         self.assertIn("1 tickers of open hype warnings", self.runs("prices")[0]["remark"])
+
+    def test_recent_top_100_tickers_get_a_price_without_an_extra_call(self):
+        self.db.collected[date(2026, 11, 19)] = ["AAPL"]   # 20 trading days before DAY
+        self.db.collected[date(2026, 11, 18)] = ["MSFT"]   # 21 trading days before DAY
+        self.grouped.append(bar("MSFT", 480.0))
+        self.assertEqual(self.run_prices(), 0)
+        self.assertEqual({r[1] for r in self.db.rows("price_daily")},
+                         {"GME", "BRK.B", "SPY", "IWM", "AAPL"})
+        grouped_calls = [c for c in self.http.calls if "/v2/aggs/grouped" in c[0]]
+        self.assertEqual(len(grouped_calls), 1)
+        self.assertIn("2 tickers of the recent top 100 not collected today",
+                      self.runs("prices")[0]["remark"])
 
     def test_without_the_hype_warning_tables_prices_still_run(self):
         def missing(db, params):

@@ -123,3 +123,4 @@ Running the tests from the project root (no database or network needed):
 source venv/bin/activate
 python3 -m unittest
 ```
+The tests of a study in `research/` need its extra packages and run separately, see [research/market-cap-curve](../research/market-cap-curve/README.md#reproduce).

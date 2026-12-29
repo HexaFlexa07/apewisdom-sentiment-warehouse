@@ -1,6 +1,6 @@
 # Documentation
 
-The detailed guides of the project. The [main README](../README.md) gives the short overview.
+The detailed guides of the project. The [main README](../README.md) gives the short overview, and [research/](../research/README.md) holds the studies built on the collected data.
 
 | Guide | Contents |
 | --- | --- |
@@ -39,11 +39,14 @@ All commands run from the project root (see [setup.md](setup.md#commands-of-ever
 `tests/`: the unit tests (no database, network or real job needed).
 - `tests/test_apewisdom.py`: Unit tests for the collector's paging, retry, notification and insert logic (network and database are mocked).
 - `tests/test_borrow.py`: Unit tests for the borrow snapshot's file parsing, download fallback and insert logic (network and database are mocked).
-- `tests/test_market_data.py`, `tests/test_shares.py`, `tests/test_backfill.py`: Unit tests for the market data jobs and backfills: trading-day mapping, ticker spelling, Massive pacing and paging, never-overwrite inserts, the rotation rules and the market cap reconstruction (network and database are mocked).
+- `tests/test_market_data.py`, `tests/test_shares.py`, `tests/test_backfill.py`: Unit tests for the market data jobs and backfills: trading-day mapping, ticker spelling, Massive pacing and paging, never-overwrite inserts, the price coverage of the top 100 and the backfill rerun that fills gaps, the rotation rules and the market cap reconstruction (network and database are mocked).
 - `tests/test_finra.py`: Unit tests for the FINRA job and its backfill: trading calendar, settlement and publication dates, file parsing and symbol spelling, skipped and empty days, never-overwrite inserts and resuming (network and database are mocked).
 - `tests/test_hype_warning.py`: Unit tests for the hype warning: the selection rules, the point-in-time and split-safe market cap, the message texts, the check after 20 trading days with splits, squeezes, missing splits, delistings and missing prices, and that no message is sent twice (database and Telegram are mocked).
 - `tests/test_cockpit_db.py`, `tests/test_cockpit_jobs.py`, `tests/test_cockpit_status.py`, `tests/test_cockpit_app.py`: Unit tests for the Pi-Cockpit's read-only query building and account check, the job allowlist and the refusal to start a running job, the status logic and the same-origin check for job starts.
 - `tests/test_backup.py`: Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
+
+`research/`: the studies built on the collected data (see [research/README.md](../research/README.md)), each in its own folder with its write-up, one script that recomputes it read-only from the database, its offline tests, extra requirements, aggregated results and charts.
+- `research/market-cap-curve/`: how new Reddit top-100 stocks did over the next 20 trading days compared with the S&P 500, by market cap. It needs the [price coverage of the top 100](collectors.md#price-coverage-of-the-top-100).
 
 `docs/`: these guides, and the screenshots in `docs/images/`.
 

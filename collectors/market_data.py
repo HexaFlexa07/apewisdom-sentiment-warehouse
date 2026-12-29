@@ -7,10 +7,11 @@ ET. Two jobs, each logged to collector_run:
 prices  Massive Grouped Daily (adjusted=false, include_otc=true) of the US
         trading day, filtered to the tickers stored in apewisdom_daily for the
         same calendar day (the 16:00 Berlin collection is 10:00 New York time
-        of that trading day) plus SPY and IWM and the tickers of hype warnings
-        still being checked (hype_warning.py), into price_daily (source
-        'massive'). Share classes are matched across spellings (BRK.B, BRK-B)
-        and stored in the ApeWisdom spelling. Splits and dividends of the last
+        of that trading day) plus SPY and IWM, the tickers that were in the
+        top 100 on one of the 20 trading days before (top_tickers) and the
+        tickers of hype warnings still being checked (hype_warning.py), into
+        price_daily (source 'massive'). Share classes are matched across
+        spellings (BRK.B, BRK-B) and stored in the ApeWisdom spelling. Splits and dividends of the last
         CA_LOOKBACK_DAYS days (so late announcements are caught) for every
         ticker ever collected go into corporate_action. An empty Grouped Daily
         (weekend, holiday) is status 'skipped', not an error.
@@ -53,7 +54,8 @@ from collectors.collector_common import (
     short_reason,
     utc_now,
 )
-from collectors.hype_warning import open_warning_tickers
+from collectors.finra import add_trading_days
+from collectors.hype_warning import open_warning_tickers, subtract_trading_days
 from collectors.market_sources import (
     ALL_TICKERS_SQL,
     DAY_TICKERS_SQL,
@@ -63,6 +65,10 @@ from collectors.market_sources import (
     CORPORATE_ACTION_INSERT_SQL,
     TICKER_CIK_INSERT_SQL,
     TICKER_CIK_SQL,
+    TOP_DAYS_AFTER,
+    TOP_DAYS_BEFORE,
+    TOP_RANK,
+    TOP_TICKERS_SQL,
     MassiveClient,
     SecClient,
     corporate_action_rows,
@@ -104,9 +110,22 @@ EDGAR_DONE_SQL = """SELECT DISTINCT collection_date FROM collector_run
 # prices
 # --------------------------------------------------------------------------
 
+def top_tickers(cursor, day):
+    """The tickers whose price of day is stored although they may not be
+    collected that day: those in the top TOP_RANK on a day from TOP_DAYS_AFTER
+    trading days before day to TOP_DAYS_BEFORE trading days after it, i.e. day
+    lies in the price window of one of their top-100 days (rule in
+    market_sources.py). The nightly run has no later collection yet, so for it
+    only the days before count; the backfill also gets the days after."""
+    first = subtract_trading_days(day, TOP_DAYS_AFTER)
+    last = add_trading_days(day, TOP_DAYS_BEFORE)
+    return fetch_column(cursor, TOP_TICKERS_SQL, (TOP_RANK, first, last))
+
+
 def load_price_inputs(day):
     """(tickers collected on day, all tickers ever collected, day already stored,
-    tickers of hype warnings still being checked)."""
+    tickers of hype warnings still being checked, top-100 tickers of the
+    surrounding days)."""
     db = connect_db()
     try:
         cursor = db.cursor()
@@ -115,7 +134,8 @@ def load_price_inputs(day):
         cursor.execute(PRICE_DAY_STORED_SQL, (day, SOURCE))
         stored = bool(cursor.fetchall())
         watched = open_warning_tickers(cursor, day)
-        return collected, everyone, stored, watched
+        top = top_tickers(cursor, day)
+        return collected, everyone, stored, watched, top
     finally:
         close_quietly(db)
 
@@ -156,8 +176,9 @@ def fetch_grouped(client, day, sleep):
 def collect_prices(day, reconstructed, client, sleep):
     """Run the prices job; returns (status, log line, notes)."""
     run = {"job": JOB_PRICES, "collection_date": day, "start_utc": utc_now()}
-    collected, everyone, stored, watched = retry(lambda: load_price_inputs(day), DB_RETRY_DELAYS,
-                                                 is_transient_db_error, "Database read", sleep)
+    collected, everyone, stored, watched, top = retry(
+        lambda: load_price_inputs(day), DB_RETRY_DELAYS, is_transient_db_error,
+        "Database read", sleep)
     if stored:
         record_run({**run, "end_utc": utc_now(), "status": "skipped",
                     "remark": "day already stored"})
@@ -170,13 +191,18 @@ def collect_prices(day, reconstructed, client, sleep):
         return "skipped", f"No trading on {day} (Grouped Daily is empty).", note
 
     fetched = utc_now()
-    # Tickers of open hype warnings get their price from the same Grouped
-    # Daily download even on days they were not collected (no extra call).
-    wanted = wanted_tickers(list(collected) + list(watched))
+    # Tickers of open hype warnings and of the recent top 100 get their price
+    # from the same Grouped Daily download even on days they were not
+    # collected (no extra call).
+    wanted = wanted_tickers(list(collected) + list(watched) + list(top))
     prices, missing = price_rows(results, wanted, day, SOURCE, fetched, reconstructed)
     status, notes = "ok", [f"{len(prices)} of {len(wanted)} tickers with a price"]
     if watched:
         notes.append(f"{len(watched)} tickers of open hype warnings")
+    collected_keys = {ticker_key(t) for t in collected}
+    earlier_top = [t for t in top if ticker_key(t) not in collected_keys]
+    if earlier_top:
+        notes.append(f"{len(earlier_top)} tickers of the recent top 100 not collected today")
     if not collected:
         status = "skipped"
         notes.append(f"no ApeWisdom tickers for {day}, benchmarks and open checks only")

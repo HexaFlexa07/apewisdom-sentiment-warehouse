@@ -1,0 +1,4 @@
+# on top of the project's requirements.txt (the script imports the project's collectors)
+pandas>=2.2
+numpy>=2.0
+matplotlib>=3.9

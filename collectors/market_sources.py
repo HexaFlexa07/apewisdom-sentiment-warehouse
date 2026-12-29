@@ -92,6 +92,18 @@ SHARE_CONCEPTS = (DEI_SHARES, GAAP_SHARES)
 DAY_TICKERS_SQL = "SELECT Ticker FROM apewisdom_daily WHERE Date = %s ORDER BY `Rank`, Ticker"
 ALL_TICKERS_SQL = "SELECT DISTINCT Ticker FROM apewisdom_daily"
 
+# Price coverage of the Reddit top 100: the nightly prices job and the price
+# backfill store a ticker's day price on every trading day from TOP_DAYS_BEFORE
+# trading days before to TOP_DAYS_AFTER trading days after each day it was in
+# the top TOP_RANK, also once it is no longer collected. So the 20-day outcome
+# of every top-100 entry can be recomputed from price_daily
+# (research/market-cap-curve). The rule is applied by market_data.top_tickers.
+TOP_RANK = 100
+TOP_DAYS_BEFORE = 5
+TOP_DAYS_AFTER = 20
+TOP_TICKERS_SQL = """SELECT DISTINCT Ticker FROM apewisdom_daily
+    WHERE `Rank` <= %s AND Date >= %s AND Date <= %s ORDER BY Ticker"""
+
 PRICE_INSERT_SQL = """INSERT INTO price_daily
     (Date, Ticker, source, open_, high_, low_, close_, volume, vwap, trades,
      fetched_utc, reconstructed)

@@ -3,10 +3,12 @@
 For every weekday from --from (default 2025-11-11, the first collection day)
 to --to (default: the day before the newest US day available), Massive
 Grouped Daily (adjusted=false, include_otc=true) is fetched and filtered to
-the tickers stored in apewisdom_daily for that day plus SPY and IWM (without
-the tickers of open hype warnings, which only the nightly job adds). Rows go
-into price_daily with source 'massive_backfill' and reconstructed = 1, next to
-(never instead of) live 'massive' rows. Splits and
+the tickers stored in apewisdom_daily for that day plus SPY and IWM, and the
+tickers that were in the top 100 on a day from 20 trading days before to 5
+trading days after it (market_data.top_tickers, the rule shared with the
+nightly job), without the tickers of open hype warnings, which only the
+nightly job adds. Rows go into price_daily with source 'massive_backfill' and
+reconstructed = 1, next to (never instead of) live 'massive' rows. Splits and
 dividends of the whole range for every ticker ever collected go into
 corporate_action, marked the same way; splits from SPLIT_LOOKBACK_DAYS before
 --from on, as backfill_mcap.py needs them for older share counts.
@@ -15,9 +17,12 @@ Massive's free plan reaches back 2 years: data from November 2025 drops out
 around November 2027, so run this before then. At 5 calls per minute (the
 pacing shared with the nightly jobs) ~280 trading days take about an hour.
 
-Idempotent and resumable: a day that already has 'massive_backfill' rows is
-skipped without a call, and a stored key is never written again. Interrupt it
-(Ctrl-C) and start it again at any time.
+Idempotent and resumable: a day on which every wanted ticker already has a
+'massive_backfill' row is skipped without a call; on any other day the missing
+tickers are added and stored rows are never written again. Interrupt it
+(Ctrl-C) and start it again at any time. A rerun fills the gaps of days stored
+by an earlier, narrower run; a day whose remaining gap is a ticker Massive has
+no price for is asked again on every rerun.
 
     python3 -m backfill.backfill_prices
     python3 -m backfill.backfill_prices --from 2025-11-11 --to 2026-12-21
@@ -46,10 +51,10 @@ from collectors.collector_common import (
     short_reason,
     utc_now,
 )
+from collectors.market_data import top_tickers
 from collectors.market_sources import (
     ALL_TICKERS_SQL,
     DAY_TICKERS_SQL,
-    PRICE_DAY_STORED_SQL,
     PRICE_INSERT_SQL,
     CORPORATE_ACTION_INSERT_SQL,
     MassiveClient,
@@ -60,6 +65,7 @@ from collectors.market_sources import (
     is_weekday,
     parse_day,
     price_rows,
+    ticker_key,
     us_market_day,
     wanted_tickers,
 )
@@ -72,6 +78,8 @@ HISTORY_DAYS = 2 * 365
 # Splits this many days before --from are fetched too: backfill_mcap.py
 # carries share counts up to 400 days old across the splits since.
 SPLIT_LOOKBACK_DAYS = 400
+
+DAY_BACKFILLED_SQL = "SELECT Ticker FROM price_daily WHERE Date = %s AND source = %s"
 
 
 def db_call(func, sleep, label="Database"):
@@ -91,10 +99,13 @@ def db_call(func, sleep, label="Database"):
 
 
 def day_inputs(cursor, day):
-    """(tickers collected on day, day already backfilled)."""
+    """({ticker_key: ApeWisdom spelling} of the tickers wanted on day: the
+    collected ones, the top-100 ones of the surrounding days and the
+    benchmarks; the subset without a backfilled row on day yet)."""
     collected = fetch_column(cursor, DAY_TICKERS_SQL, (day,))
-    cursor.execute(PRICE_DAY_STORED_SQL, (day, SOURCE))
-    return collected, bool(cursor.fetchall())
+    wanted = wanted_tickers(list(collected) + list(top_tickers(cursor, day)))
+    stored = {ticker_key(t) for t in fetch_column(cursor, DAY_BACKFILLED_SQL, (day, SOURCE))}
+    return wanted, {k: t for k, t in wanted.items() if k not in stored}
 
 
 def backfill(first, last, client, sleep, clock=time.monotonic):
@@ -116,8 +127,8 @@ def backfill(first, last, client, sleep, clock=time.monotonic):
     started = clock()
     calls = 0
     for n, day in enumerate(days, 1):
-        collected, done = db_call(lambda c: day_inputs(c, day), sleep)
-        if done:
+        wanted, gaps = db_call(lambda c: day_inputs(c, day), sleep)
+        if not gaps:
             skipped += 1
             continue
         results = client.grouped_daily(day)
@@ -126,15 +137,15 @@ def backfill(first, last, client, sleep, clock=time.monotonic):
             empty_days += 1
             log(f"[{n}/{len(days)}] {day}: no trading (holiday)")
             continue
-        wanted = wanted_tickers(collected)
-        rows, missing = price_rows(results, wanted, day, SOURCE, utc_now(), 1)
+        rows, missing = price_rows(results, gaps, day, SOURCE, utc_now(), 1)
         count = db_call(lambda c: insert_new(c, PRICE_INSERT_SQL, rows)[0], sleep)
         rows_total += count
         stored_days += 1
         remaining = len(days) - n
         eta = (clock() - started) / calls * remaining / 60 if calls else 0
-        log(f"[{n}/{len(days)}] {day}: {count} prices for {len(rows)} of {len(wanted)} "
-            f"tickers ({len(missing)} without price); about {eta:.0f} min left")
+        log(f"[{n}/{len(days)}] {day}: {count} new prices for {len(gaps)} of {len(wanted)} "
+            f"tickers not stored yet ({len(missing)} without price); "
+            f"about {eta:.0f} min left")
     return stored_days, rows_total, empty_days, skipped
 
 

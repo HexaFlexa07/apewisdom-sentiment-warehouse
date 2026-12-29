@@ -219,3 +219,6 @@ __marimo__/
 
 # Pi-Cockpit: output of jobs started from the app
 cockpit_runs/
+
+# Research: local intermediate files of a study
+research/**/cache/

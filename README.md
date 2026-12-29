@@ -11,6 +11,11 @@ To be able to analyze these market dynamics over the long term, this project imp
 
 Next to the daily Reddit mentions, nightly jobs store the borrow fee and availability from Interactive Brokers, prices, splits, dividends and share counts from Massive and SEC EDGAR, and FINRA short data for the collected tickers. On trading days a Telegram message warns about Reddit-hyped stocks below $50M market cap, which in the past mostly did worse than the S&P 500, and checks the warnings once a month. A small web app on the Pi, the Pi-Cockpit, shows the job status, starts jobs and browses the database read-only.
 
+## Research
+The warehouse is the base of small studies in [research/](research/README.md), each recomputed by one script from the project's own tables. The first, [market-cap-curve](research/market-cap-curve/README.md), finds that of 94 stocks below $50M market cap that newly entered the Reddit top 100 from December 2025 to November 2026, 81 % did worse than the S&P 500 over the next 20 trading days (median: 30 points worse), while from about $100M up there was no pattern. This is an association in past data, not a forecast.
+
+![20-day return minus the S&P 500 by market cap](research/market-cap-curve/figures/curve.png)
+
 ![Grafana Dashboard Example for Apple Inc.](docs/images/Grafana_Dashboard_AAPL-1.png)
 
 ![Grafana Dashboard Example for Microsoft Corp.](docs/images/Grafana_Dashboard_MSFT-1.png)
@@ -23,6 +28,7 @@ Next to the daily Reddit mentions, nightly jobs store the borrow fee and availab
 | `cockpit/` | The Pi-Cockpit web app for the Raspberry Pi and its systemd unit |
 | `mac_app/` | The Pi-Cockpit Mac app |
 | `tests/` | The unit tests (no database or network needed) |
+| `research/` | The studies built on the collected data: write-up, script, aggregated results and charts |
 | `docs/` | The detailed guides and the screenshots |
 | `api.py`, `start_api.sh` | The FastAPI backend and its start script |
 | `backup.py` | The nightly database backup |
@@ -64,6 +70,7 @@ An installation from before the folder layout needs new crontab lines and an upd
 - [Pi-Cockpit and Mac app](docs/cockpit.md)
 - [Backup](docs/backup.md)
 - [Updating an existing installation to the folder layout](docs/updating-to-folders.md)
+- [Research](research/README.md): the studies built on the collected data
 
 ## Future Outlook
 While the core functionality of data collection, historicization and API access is fully operational, the following features are planned for future development:

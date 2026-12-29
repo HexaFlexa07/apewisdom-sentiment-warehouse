@@ -17,6 +17,7 @@ from unittest import mock
 from backfill import backfill_mcap
 from backfill import backfill_prices
 from collectors import collector_common
+from collectors import market_data
 from collectors import market_sources
 from tests.test_market_data import (ENV, FakeDb, FakeHttp, FakePacer, FakeResponse, bar,
                              companyfacts)
@@ -127,6 +128,8 @@ class BackfillPricesTest(unittest.TestCase):
         self.db = FakeDb(collected={D(2025, 11, 11): ["GME", "BRK.B"],
                                     D(2025, 11, 12): ["GME"],
                                     D(2025, 11, 14): ["AMC"]})
+        self.db.handle(backfill_prices.DAY_BACKFILLED_SQL, lambda db, p: [
+            (r[1],) for r in db.rows("price_daily") if (r[0], r[2]) == tuple(p)])
         self.http = FakeHttp()
         self.holidays = {D(2025, 11, 13)}
         self.http.route("/v2/aggs/grouped", self.grouped)
@@ -170,10 +173,11 @@ class BackfillPricesTest(unittest.TestCase):
         per_day = {}
         for r in rows:
             per_day.setdefault(r[0], set()).add(r[1])
-        self.assertEqual(per_day, {D(2025, 11, 11): {"GME", "BRK.B", "SPY", "IWM"},
-                                   D(2025, 11, 12): {"GME", "SPY", "IWM"},
-                                   D(2025, 11, 14): {"AMC", "SPY", "IWM"},
-                                   D(2025, 11, 17): {"SPY", "IWM"}})
+        # Every day lies within 5 trading days before or 20 after a top-100
+        # day of each collected ticker, so all three are stored on every day.
+        every = {"GME", "BRK.B", "AMC", "SPY", "IWM"}
+        self.assertEqual(per_day, {D(2025, 11, 11): every, D(2025, 11, 12): every,
+                                   D(2025, 11, 14): every, D(2025, 11, 17): every})
         (split,) = self.db.rows("corporate_action")
         self.assertEqual(split[:4], ("AMC", "split", D(2025, 8, 1), "massive_backfill"))
         self.assertEqual(split[9], 1)
@@ -183,7 +187,7 @@ class BackfillPricesTest(unittest.TestCase):
                          .isoformat())
         (run,) = self.db.runs
         self.assertEqual((run["job"], run["status"], run["collection_date"], run["rows_written"]),
-                         ("backfill_prices", "ok", D(2025, 11, 17), 13))
+                         ("backfill_prices", "ok", D(2025, 11, 17), 21))
         self.assertIn("1 without trading", run["remark"])
 
     def test_resume_skips_stored_days_and_never_overwrites(self):
@@ -201,6 +205,38 @@ class BackfillPricesTest(unittest.TestCase):
         self.assertEqual(self.grouped_days(), ["2025-11-13", "2025-11-14", "2025-11-17"])
         for key, row in stored.items():
             self.assertEqual(self.db.tables["price_daily"][key], row)
+
+    def test_top_100_tickers_from_5_trading_days_before_to_20_after(self):
+        # GME is in the top 100 only on Wed 2025-12-10; RANKLOW only at rank 101.
+        self.db.collected = {D(2025, 12, 10): ["GME"] + [f"T{n}" for n in range(99)] + ["RANKLOW"]}
+        db = self.db.connect()
+        days = {D(2025, 12, 2): False,    # 6 trading days before
+                D(2025, 12, 3): True,     # 5 trading days before
+                D(2025, 12, 10): True,
+                D(2026, 1, 9): True,      # 20 trading days after (with 12-25 and 1-1 closed)
+                D(2026, 1, 12): False}    # 21 trading days after
+        for day, inside in days.items():
+            tickers = market_data.top_tickers(db.cursor(), day)
+            self.assertEqual("GME" in tickers, inside, day)
+            self.assertNotIn("RANKLOW", tickers)
+
+    def test_rerun_fills_gaps_of_partly_stored_days(self):
+        # An earlier, narrower run stored only GME on 11-11 and every ticker on 11-12.
+        old = (D(2025, 11, 11), "GME", "massive_backfill", None, None, None, Decimal("19"),
+               None, None, None, "old", 1)
+        self.db.tables["price_daily"][(D(2025, 11, 11), "GME", "MASSIVE_BACKFILL")] = old
+        for t in ("GME", "BRK.B", "AMC", "SPY", "IWM"):
+            self.db.tables["price_daily"][(D(2025, 11, 12), t, "MASSIVE_BACKFILL")] = (
+                D(2025, 11, 12), t, "massive_backfill") + (None,) * 9
+        self.assertEqual(self.run_main("--from", "2025-11-11", "--to", "2025-11-12"), 0)
+        self.assertEqual(self.grouped_days(), ["2025-11-11"])       # 11-12 is complete
+        self.assertEqual(self.db.tables["price_daily"][(D(2025, 11, 11), "GME",
+                                                        "MASSIVE_BACKFILL")], old)
+        self.assertEqual(sorted(r[1] for r in self.db.rows("price_daily")
+                                if r[0] == D(2025, 11, 11)),
+                         ["AMC", "BRK.B", "GME", "IWM", "SPY"])
+        self.assertIn("4 new prices for 4 of 5 tickers", self.output.getvalue())
+        self.assertIn("1 days stored, 1 already there", self.db.runs[-1]["remark"])
 
     def test_live_rows_are_kept_next_to_backfilled_ones(self):
         live = (D(2025, 11, 11), "GME", "massive", None, None, None, Decimal("19"), None, None,
