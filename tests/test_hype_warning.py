@@ -302,8 +302,8 @@ class DailyMessageTest(unittest.TestCase):
         self.assertNotIn("\U0001f195 <b>MIDC", text)
         self.assertIn("Shortable at IBKR now: TINY (12.8 % p.a.)", text)
         # the look back, HTML-escaped for Telegram's parse mode
-        self.assertIn("Of 94 stocks below $50M market cap that newly entered the Reddit top 100 "
-                      "from Dec 2025 to Nov 2026, 81 % did worse than the S&amp;P 500 over the "
+        self.assertIn("Of 92 new entries (signals) below $50M market cap into the Reddit top 100 "
+                      "from Dec 2025 to Nov 2026, 82 % did worse than the S&amp;P 500 over the "
                       "next 20 trading days (median: 30 points worse). A look back, not a "
                       "forecast for a single stock.", text)
         self.assertNotIn("S&P", text)
@@ -697,7 +697,7 @@ class RunTest(unittest.TestCase):
         text = data["text"]
         self.assertIn("Mid &amp; Co", text)
         self.assertIn("Shortable at IBKR now: RSPL (0.8 % p.a.), TINY (12.8 % p.a.)", text)
-        self.assertIn("81 % did worse than the S&amp;P 500", text)
+        self.assertIn("82 % did worse than the S&amp;P 500", text)
         self.assertNotIn("MCRO", text)
         (message,) = self.db.messages()
         self.assertEqual((message["kind"], message["ref_date"]), ("daily", TODAY))

@@ -17,9 +17,9 @@ is opened read-only, the MariaDB/MySQL session is set to READ ONLY.
     python3 research/market-cap-curve/build_capcurve.py                  # MariaDB/MySQL from .env
     python3 research/market-cap-curve/build_capcurve.py --sqlite copy.db # a SQLite copy
 
-When more than 5 % of the closed 20-day windows have no usable price, or more than 5 % of the
-top-100 ticker-days have no close in the 5 trading days before, it stops without writing
-anything (see "Reproduce" in the README).
+When more than 5 % of the signals with a closed 20-day window have no usable price, or more than
+5 % of the new entries that could be such signals have no close in the 5 trading days before (so
+no market cap), it stops without writing anything (see "Reproduce" in the README).
 
 Method in short (details in the README):
   signal   = a ticker in the ApeWisdom top 100 on a US trading day D that was not in the top 100
@@ -58,7 +58,7 @@ ROBUST_BANDWIDTHS = [0.12, BANDWIDTH, 0.35]
 TRIM = 10                   # best and worst signals left out in one of the checks
 LIMITS = [25e6, 30e6, 40e6, 50e6, 60e6, 75e6, 100e6, 125e6, 150e6, 200e6, 250e6, 300e6]
 MIN_GROUP = 3               # groups with fewer signals are left out of the tables
-MAX_MISSING = 0.05          # more 20-day windows than this without a usable price: stop
+MAX_MISSING = 0.05          # a larger share of signals or new entries than this without prices: stop
 
 # ------------------------------------------------------------------ data
 def connect(sqlite_path=None):
@@ -131,9 +131,9 @@ def prepare(d):
 
 # ------------------------------------------------------------------ signals
 def daily_lists(d, close, cal, splits, cik_of, ed, mas):
-    """(lists, members). lists: (date, ticker, mcap) of the top-100 tickers that pass the filters
-    and have a market cap; attrs['no_close'] counts those left out for lack of a close in the
-    5 trading days before the day, attrs['checked'] all that passed the filters.
+    """(lists, members). lists: (date, ticker, mcap, no_close) of the top-100 tickers that pass the
+    filters; mcap is NaN without a usable market cap, no_close marks those that have none for lack
+    of a close in the 5 trading days before the day.
     members: {date: keys of all top-100 tickers except word-like ones and ETFs}, also those
     without a market cap."""
     ci = {x: i for i, x in enumerate(cal)}
@@ -141,7 +141,7 @@ def daily_lists(d, close, cal, splits, cik_of, ed, mas):
     CL = close.to_numpy()
     foreign = {cik for cik, erows in ed.items()
                if any((r[5] or '').startswith(('20-F', '40-F')) for r in erows)}
-    rows, members, no_close, checked = [], {}, 0, 0
+    rows, members = [], {}
     ape = d['ape'][d['ape'].Date.isin(ci)].sort_values('Rank')
     for D, top in ape.groupby('Date'):
         i = ci[D]
@@ -154,25 +154,19 @@ def daily_lists(d, close, cal, splits, cik_of, ed, mas):
                 continue
             members[D].add(k)
             cik = cik_of.get(k)
-            if i < 1 or cik in foreign:
+            if cik in foreign:
                 continue
-            checked += 1
             nc = None if t not in cols else next(
                 ((cal[j], CL[j, cols[t]]) for j in range(i - 1, max(i - 1 - CLOSE_STALE_TRADING_DAYS, -1), -1)
                  if np.isfinite(CL[j, cols[t]])), None)
-            if nc is None:
-                no_close += 1
-                continue
-            cdate, cpx = nc
-            picked = pick_shares(massive_record(mrows), edgar_record(ed.get(cik, []), D), splits.get(k, []), cdate)
-            if not picked:
-                continue
-            mcap = picked[1] * cpx
-            if np.isfinite(mcap) and mcap >= MIN_MCAP:
-                rows.append((D, t, mcap))
-    out = pd.DataFrame(rows, columns=['date', 'ticker', 'mcap'])
-    out.attrs.update(no_close=no_close, checked=checked)
-    return out, members
+            mcap = np.nan
+            if nc:
+                cdate, cpx = nc
+                picked = pick_shares(massive_record(mrows), edgar_record(ed.get(cik, []), D), splits.get(k, []), cdate)
+                if picked and picked[1] * cpx >= MIN_MCAP:
+                    mcap = picked[1] * cpx
+            rows.append((D, t, mcap, nc is None))
+    return pd.DataFrame(rows, columns=['date', 'ticker', 'mcap', 'no_close']), members
 
 
 def new_signals(lists, members, cal):
@@ -184,8 +178,16 @@ def new_signals(lists, members, cal):
     return lists[new].reset_index(drop=True)
 
 
+def study_period(new, members, cal):
+    """The new entries after the warm-up whose 20-day window is closed."""
+    ci = {x: i for i, x in enumerate(cal)}
+    first = ci[min(members)] + WARMUP if members else 0
+    i0 = np.array([ci[x] for x in new.date], dtype=int)
+    return new[(i0 >= first) & (i0 + HOLD <= len(cal) - 1)].reset_index(drop=True)
+
+
 def returns(sig, close, cal, splits, divs):
-    """The signals with a closed 20-day window and their returns. excess is NaN without a usable
+    """The signals (closed 20-day windows only) with their returns. excess is NaN without a usable
     price (no close on D or none after it); last_close marks an exit at the last close inside
     the window because the exit day has none."""
     ci = {x: i for i, x in enumerate(cal)}
@@ -209,9 +211,7 @@ def returns(sig, close, cal, splits, divs):
         return ret if held == HOLD else np.nan
 
     out = sig.copy()
-    i0 = np.array([ci[x] for x in out.date], dtype=int)
-    closed = i0 + HOLD <= len(cal) - 1                       # closed windows only
-    out, i0 = out[closed].copy(), i0[closed]
+    i0 = [ci[x] for x in out.date]
     stock = [total(t, i) for t, i in zip(out.ticker, i0)]
     out['r_stock'] = np.array([ret for ret, _ in stock], dtype=float)
     out['last_close'] = np.array([0 < held < HOLD for _, held in stock], dtype=bool)
@@ -415,15 +415,15 @@ def price_gaps(df):
     return int(df.excess.isna().sum()), len(df)
 
 
-def coverage_message(missing, total, no_close, checked):
+def coverage_message(missing, total, no_close, entries):
     """None when price_daily covers the study well enough, else the reason to stop.
 
     missing / total: closed 20-day windows without a usable price (no close on the signal day
-    or none after it); no_close / checked: top-100 ticker-days without a close in the 5 trading
-    days before (no market cap, so a signal there is never found)."""
+    or none after it); no_close / entries: new entries of the same period without a
+    close in the 5 trading days before (no market cap, so they never become signals)."""
     gaps = [f'{a} of {b} {what} ({100 * a / b:.0f} %)'
             for a, b, what in ((missing, total, 'closed 20-day windows have no usable price'),
-                               (no_close, checked, 'top-100 ticker-days lack a close in the 5 trading days before'))
+                               (no_close, entries, 'new entries lack a close in the 5 trading days before'))
             if b and a / b > MAX_MISSING]
     if gaps:
         return (f'Price coverage too low: {"; ".join(gaps)} in price_daily (more than {100 * MAX_MISSING:.0f} %). '
@@ -513,19 +513,16 @@ def main(argv=None):
         db.close()
     close, cal, splits, divs, cik_of, ed, mas = prepare(d)
     lists, members = daily_lists(d, close, cal, splits, cik_of, ed, mas)
-    print(f'top-100 ticker-days after the filters: {lists.attrs["checked"]}; '
-          f'without a close in the 5 trading days before: {lists.attrs["no_close"]}')
-    sig = new_signals(lists, members, cal)
-    if members:
-        warm_end = cal[min(cal.index(min(members)) + WARMUP, len(cal) - 1)]
-        print(f'top-100 ticker-days with a market cap: {len(lists)}; new signals: {len(sig)}; '
-              f'warm-up ends {warm_end}')
-        sig = sig[sig.date >= warm_end]
-    closed = returns(sig, close, cal, splits, divs)
+    entries = study_period(new_signals(lists, members, cal), members, cal)
+    no_close, no_mcap = int(entries.no_close.sum()), int(entries.mcap.isna().sum())
+    print(f'new entries after the warm-up with a closed 20-day window: {len(entries)}; '
+          f'without a close in the 5 trading days before: {no_close}; '
+          f'without a usable market cap for another reason: {no_mcap - no_close}')
+    closed = returns(entries[entries.mcap.notna()], close, cal, splits, divs)
     missing, total = price_gaps(closed)
     print(f'closed signals: {total}; exit at a last close before the exit day: {closed.last_close.sum()}; '
           f'without a usable price: {missing}')
-    problem = coverage_message(missing, total, lists.attrs['no_close'], lists.attrs['checked'])
+    problem = coverage_message(missing, total, no_close, len(entries))
     if problem:
         print(problem, file=sys.stderr)
         return 2

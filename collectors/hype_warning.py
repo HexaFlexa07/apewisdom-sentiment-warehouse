@@ -1,10 +1,11 @@
 """Daily Telegram warning about Reddit-hyped stocks below $50M market cap, and its monthly check.
 
-A look back over the collected data found that of 94 stocks below $50M market
-cap that newly entered the Reddit top 100 from Dec 2025 to Nov 2026, 81 % did
-worse than the S&P 500 over the next 20 trading days (median: 30 percentage
-points worse); from $50M up the effect was not proven. This job turns that
-into a warning before buying; it is not a trading signal.
+A look back over the collected data (research/market-cap-curve) found that of
+92 new entries (signals) below $50M market cap into the Reddit top 100 from
+Dec 2025 to Nov 2026, 82 % did worse than the S&P 500 over the next 20 trading
+days (median: 30 percentage points worse); from $50M up the effect was not
+proven. This job turns that into a warning before buying; it is not a trading
+signal.
 
 Run after the 16:05 borrow snapshot on every day (cron 16:15, and 18:15 after
 the 18:00 fallback collection); on days without US trading it only logs a
@@ -112,10 +113,11 @@ ETF_TICKERS = frozenset({'SPY', 'QQQ', 'VOO', 'VTI', 'VT', 'TQQQ', 'SQQQ'})
 # Massive ticker types that are funds or notes, not company shares.
 FUND_TYPES = frozenset({'ETF', 'ETN', 'ETV', 'ETS', 'FUND'})
 
-# The look back the daily message quotes (stocks below MCAP_LIMIT that newly
-# entered the top 100, Dec 2025 to Nov 2026, against the S&P 500).
-LOOK_BACK = ("Of 94 stocks below $50M market cap that newly entered the Reddit top 100 "
-             "from Dec 2025 to Nov 2026, 81 % did worse than the S&P 500 over the next "
+# The look back the daily message quotes (new entries below MCAP_LIMIT into the
+# top 100, Dec 2025 to Nov 2026, against the S&P 500): the 50000000 row of
+# research/market-cap-curve/results/limits.csv.
+LOOK_BACK = ("Of 92 new entries (signals) below $50M market cap into the Reddit top 100 "
+             "from Dec 2025 to Nov 2026, 82 % did worse than the S&P 500 over the next "
              "20 trading days (median: 30 points worse). A look back, not a forecast for "
              "a single stock.")
 

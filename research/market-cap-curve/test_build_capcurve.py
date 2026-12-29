@@ -96,7 +96,8 @@ class StudyDataTest(unittest.TestCase):
             con.close()
         close, cal, splits, divs, cik_of, ed, mas = bc.prepare(d)
         lists, members = bc.daily_lists(d, close, cal, splits, cik_of, ed, mas)
-        out = bc.returns(bc.new_signals(lists, members, cal), close, cal, splits, divs)
+        self.entries = bc.study_period(bc.new_signals(lists, members, cal), members, cal)
+        out = bc.returns(self.entries[self.entries.mcap.notna()], close, cal, splits, divs)
         return lists, members, out
 
     def delete_closes(self, first, last):
@@ -113,9 +114,10 @@ class StudyDataTest(unittest.TestCase):
 
     def test_market_cap_uses_the_close_before_the_day_and_skips_words_and_etfs(self):
         lists, members, _ = self.pipeline()
-        on_d = lists[lists.date == self.D]
-        self.assertEqual(list(on_d.ticker), ['ABCD'])          # XYZQ has no share count
-        self.assertAlmostEqual(on_d.mcap.iloc[0], 2_000_000 * 10.0)
+        mcap = lists[lists.date == self.D].set_index('ticker').mcap
+        self.assertEqual(set(mcap.index), {'ABCD', 'XYZQ'})
+        self.assertAlmostEqual(mcap['ABCD'], 2_000_000 * 10.0)
+        self.assertTrue(np.isnan(mcap['XYZQ']))                # no share count
         self.assertEqual(members[self.D], {'ABCD', 'XYZQ'})    # but it was in the list
 
     def test_a_listed_ticker_without_a_market_cap_is_not_new_later(self):
@@ -125,7 +127,7 @@ class StudyDataTest(unittest.TestCase):
                                      3_000_000, self.cal[23], '10-Q'))
         self.db.add('price_daily', *[(d, 'XYZQ', 'massive', 7.0) for d in self.cal])
         lists, _, out = self.pipeline()
-        self.assertEqual(lists[lists.ticker == 'XYZQ'].date.min(), self.cal[24])
+        self.assertEqual(lists[(lists.ticker == 'XYZQ') & lists.mcap.notna()].date.min(), self.cal[24])
         self.assertEqual(list(out.ticker), ['ABCD'])
 
     def test_foreign_filers_are_left_out_also_with_a_massive_share_count(self):
@@ -133,7 +135,7 @@ class StudyDataTest(unittest.TestCase):
                                      2_000_000, date(2025, 3, 1), '20-F'))
         self.db.add('shares_snapshot', (self.cal[24], 'ABCD', 2_000_000, 'ADRC'))
         lists, _, out = self.pipeline()
-        self.assertTrue(lists.empty)
+        self.assertNotIn('ABCD', set(lists.ticker))
         self.assertTrue(out.empty)
 
     def test_total_return_takes_out_the_split_and_adds_the_dividend(self):
@@ -191,6 +193,22 @@ class StudyDataTest(unittest.TestCase):
         code, err = self.run_main()
         self.assertEqual(code, 2)
         self.assertIn('Price coverage too low: 1 of 1 closed 20-day windows have no usable price', err)
+
+    def test_new_entries_without_an_earlier_close_stop_the_run(self):
+        # XYZQ is priced on each of its 50 days in the list, but the only new entry is not
+        self.db.add('price_daily', *[(d, 'XYZQ', 'massive', 7.0) for d in self.cal])
+        self.delete_closes(self.cal[0], self.cal[24])
+        code, err = self.run_main()
+        self.assertEqual(code, 2)
+        self.assertIn('Price coverage too low: 1 of 1 new entries lack a close in the 5 trading days before', err)
+
+    def test_only_entries_after_the_warm_up_with_a_closed_window_are_checked(self):
+        self.db.add('apewisdom_daily', (self.cal[19], 5, 'WARM', 'Warm Inc'), (self.cal[20], 5, 'FRST', 'First Inc'),
+                    (self.cal[29], 5, 'LAST', 'Last Inc'), (self.cal[30], 5, 'OPEN', 'Open Inc'),
+                    (self.cal[30], 6, 'OPNX', 'Open Too Inc'))
+        self.pipeline()
+        self.assertEqual(dict(zip(self.entries.ticker, self.entries.no_close)),
+                         {'FRST': True, 'ABCD': False, 'LAST': True})
 
     def test_no_market_cap_at_all_stops_with_a_message(self):
         self.db.db.execute('DELETE FROM edgar_shares')
@@ -269,15 +287,15 @@ class SignalRuleTest(unittest.TestCase):
 
 class CoverageTest(unittest.TestCase):
     def test_within_the_limit(self):
-        self.assertIsNone(bc.coverage_message(5, 100, 50, 1000))
+        self.assertIsNone(bc.coverage_message(5, 100, 10, 200))
 
     def test_too_many_windows_without_prices(self):
-        text = bc.coverage_message(6, 100, 0, 1000)
+        text = bc.coverage_message(6, 100, 0, 200)
         self.assertIn('Price coverage too low: 6 of 100 closed 20-day windows', text)
         self.assertIn('rerun the price backfill', text)
 
-    def test_too_many_days_without_a_close_before(self):
-        self.assertIn('60 of 1000 top-100 ticker-days', bc.coverage_message(0, 100, 60, 1000))
+    def test_too_many_new_entries_without_a_close_before(self):
+        self.assertIn('11 of 200 new entries', bc.coverage_message(0, 100, 11, 200))
 
     def test_no_window_at_all(self):
         self.assertIn('No signal with a closed 20-day window', bc.coverage_message(0, 0, 0, 0))

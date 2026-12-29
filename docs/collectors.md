@@ -70,7 +70,7 @@ python3 -m backfill.backfill_finra --from 2026-12-18 --to 2026-12-18
 ```
 
 ## Hype Warning
-"collectors/hype_warning.py" sends a short Telegram warning about Reddit-hyped stocks below $50M market cap, through the same bot that sends the backups. A look back over the collected data found that of 94 stocks below $50M market cap that newly entered the Reddit top 100 from December 2025 to November 2026, 81 % did worse than the S&P 500 over the next 20 trading days (median: 30 percentage points worse); from $50M up the effect was not proven, so larger stocks are not listed. The message is a warning before buying, not a trading tip and not a forecast for a single stock: single stocks can still rise sharply, and most of these stocks cannot be borrowed for a short sale.
+"collectors/hype_warning.py" sends a short Telegram warning about Reddit-hyped stocks below $50M market cap, through the same bot that sends the backups. A look back over the collected data ([research/market-cap-curve](../research/market-cap-curve/README.md)) found that of 92 new entries (signals) below $50M market cap into the Reddit top 100 from December 2025 to November 2026, 82 % did worse than the S&P 500 over the next 20 trading days (median: 30 percentage points worse); from $50M up the effect was not proven, so larger stocks are not listed. The message is a warning before buying, not a trading tip and not a forecast for a single stock: single stocks can still rise sharply, and most of these stocks cannot be borrowed for a short sale.
 
 Example of the daily message:
 ```text
@@ -82,7 +82,7 @@ These stocks from the Reddit top 100 with a market cap below $50M are statistica
 MIDC Mid & Co ($40M) · not borrowable
 
 Shortable at IBKR now: RSPL (0.8 % p.a.), TINY (12.8 % p.a.)
-Of 94 stocks below $50M market cap that newly entered the Reddit top 100 from Dec 2025 to Nov 2026, 81 % did worse than the S&P 500 over the next 20 trading days (median: 30 points worse). A look back, not a forecast for a single stock.
+Of 92 new entries (signals) below $50M market cap into the Reddit top 100 from Dec 2025 to Nov 2026, 82 % did worse than the S&P 500 over the next 20 trading days (median: 30 points worse). A look back, not a forecast for a single stock.
 🆕 = new (in no warning of the last 20 trading days). Single stocks can still rise sharply. A warning before buying, not a recommendation to trade.
 ```
 
