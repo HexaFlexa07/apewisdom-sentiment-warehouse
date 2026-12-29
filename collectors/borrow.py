@@ -5,7 +5,8 @@ Interactive Brokers publishes its current short-stock list anonymously as
 history, so a day that is not archived is lost. This script downloads the
 file (HTTPS, with an FTP fallback), checks that it is complete and stores one
 row per ticker collected today in apewisdom_daily, plus the benchmarks SPY and
-IWM, in borrow_snapshot for the given slot:
+IWM and the tickers whose hype warning check is still open (hype_warning.py;
+also when they left the Reddit list), in borrow_snapshot for the given slot:
 
     python3 -m collectors.borrow --slot 1605   # 16:05 Berlin, with the mention snapshot
     python3 -m collectors.borrow --slot 2145   # 21:45 Berlin, shortly before the US close
@@ -58,6 +59,7 @@ from collectors.collector_common import (
     short_reason,
     utc_now,
 )
+from collectors.hype_warning import open_warning_tickers
 
 SLOTS = ("1605", "2145")
 BENCHMARKS = ("SPY", "IWM")
@@ -232,13 +234,14 @@ def snapshot_rows(tickers, ibkr, day, slot, fetched_utc):
 # Database
 # --------------------------------------------------------------------------
 
-def wanted_tickers(collected):
-    """Today's collected tickers plus the benchmarks, each once (case-insensitive).
+def wanted_tickers(collected, watched=()):
+    """Today's collected tickers plus the benchmarks and the tickers of open
+    hype warning checks, each once (case-insensitive).
 
     A ticker longer than the Ticker column is skipped, so it cannot fail the
     snapshot's insert."""
     result, seen = [], set()
-    for ticker in list(collected) + list(BENCHMARKS):
+    for ticker in list(collected) + list(BENCHMARKS) + list(watched):
         if len(ticker) > TICKER_MAX:
             log(f"Ticker {ticker!r} longer than {TICKER_MAX} characters skipped")
             continue
@@ -251,7 +254,8 @@ def wanted_tickers(collected):
 
 def load_tickers(day, slot):
     """(tickers collected on day, whether the slot is stored for day already,
-    whether a collector run for day has finished)."""
+    whether a collector run for day has finished, tickers of open hype warning
+    checks)."""
     db = connect_db()
     try:
         cursor = db.cursor()
@@ -261,20 +265,23 @@ def load_tickers(day, slot):
         stored = bool(cursor.fetchall())
         cursor.execute(COLLECTOR_DONE_SQL, (day,))
         collector_done = bool(cursor.fetchall())
-        return collected, stored, collector_done
+        # Empty while the hype warning tables do not exist yet.
+        watched = open_warning_tickers(cursor, day)
+        return collected, stored, collector_done, watched
     finally:
         close_quietly(db)
 
 
 def wait_for_tickers(day, slot, sleep):
-    """(collected tickers, slot stored), waiting while the day's collector run
-    may still be busy and the slot is not stored yet."""
+    """(collected tickers, slot stored, tickers of open hype warning checks),
+    waiting while the day's collector run may still be busy and the slot is not
+    stored yet."""
     for delay in (*COLLECTOR_WAIT_DELAYS, None):
-        collected, stored, collector_done = retry(
+        collected, stored, collector_done, watched = retry(
             lambda: load_tickers(day, slot), DB_RETRY_DELAYS, is_transient_db_error,
             "Database read", sleep)
         if stored or collected or collector_done or delay is None:
-            return collected, stored
+            return collected, stored, watched
         log(f"No tickers for {day} yet and the collector run has not finished; "
             f"checking again in {delay}s")
         sleep(delay)
@@ -315,7 +322,7 @@ def write_snapshot(rows, run):
 
 def collect(day, slot, run, sleep):
     """Store the slot's snapshot; returns the log line describing the outcome."""
-    collected, stored = wait_for_tickers(day, slot, sleep)
+    collected, stored, watched = wait_for_tickers(day, slot, sleep)
     if stored:
         record_run({**run, "end_utc": utc_now(), "status": "skipped",
                     "remark": "slot already stored"})
@@ -324,7 +331,9 @@ def collect(day, slot, run, sleep):
     ibkr = retry(download_file, DOWNLOAD_RETRY_DELAYS, is_transient_download_error,
                  "IBKR download", sleep)
     fetched_utc = utc_now()
-    rows = snapshot_rows(wanted_tickers(collected), ibkr, day, slot, fetched_utc)
+    # The file lists every symbol: the tickers of open hype warning checks
+    # need no extra download.
+    rows = snapshot_rows(wanted_tickers(collected, watched), ibkr, day, slot, fetched_utc)
     in_file = sum(row[4] for row in rows)
     notes = [f"{in_file} of {len(rows)} in file"]
     status = "ok"
@@ -332,7 +341,9 @@ def collect(day, slot, run, sleep):
         # The day's mention collection has not succeeded (yet); it reports that
         # itself. Store the benchmarks so the slot is not empty.
         status = "skipped"
-        notes.append(f"no ApeWisdom tickers for {day}, benchmarks only")
+        notes.append(f"no ApeWisdom tickers for {day}, benchmarks and open checks only")
+    if watched:
+        notes.append(f"{len(watched)} tickers of open hype warning checks")
     run.update(status=status, end_utc=fetched_utc, source_timestamp=ibkr["bof"],
                remark="; ".join(notes))
     count = retry(lambda: write_snapshot(rows, run), DB_RETRY_DELAYS,

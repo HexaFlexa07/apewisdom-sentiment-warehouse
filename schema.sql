@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS `collector_run` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- Interactive Brokers borrow snapshot (usa.txt) written by borrow.py: one row
--- per ticker collected that day in apewisdom_daily (plus SPY and IWM) and slot
+-- per ticker collected that day in apewisdom_daily (plus SPY and IWM and the
+-- tickers of hype warnings still being checked) and slot
 -- ('1605' / '2145', Berlin time). Rows are never updated.
 --   file_time_et:     the file's '#BOF|YYYY.MM.DD|HH:MM:SS' time (New York)
 --   in_file:          0 = not in the file, i.e. not borrowable or not listed at IBKR
@@ -274,32 +275,31 @@ CREATE TABLE IF NOT EXISTS `finra_short_interest` (
 
 -- ---------------------------------------------------------------------------
 -- Reddit hype warning (collectors/hype_warning.py): the daily list of Reddit
--- top-100 nano and micro caps sent to Telegram, its check 20 trading days
--- later and the messages sent. Rows are never updated.
+-- top-100 stocks below $50M market cap sent to Telegram, its check 20 trading
+-- days later and the messages sent. Rows are never updated.
 -- ---------------------------------------------------------------------------
 
 -- The daily list: one row per collection day (Berlin, as apewisdom_daily.Date,
 -- always a US trading day) and listed ticker. Only data stored before the run
 -- is used (point-in-time).
---   bucket:        'nano' (market cap below $50M) or 'micro' ($50M to $300M)
---   market_cap:    shares x close_price
+--   market_cap:    shares x close_price, below $50M
 --   shares:        the newest known share count (shares_source 'massive' =
 --                  shares_snapshot, 'edgar' = edgar_shares, as of shares_asof),
 --                  corrected for the splits between shares_asof and close_date
 --   close_price / close_date: the newest unadjusted close before Date
 --   is_new:        1 = in no list sent on the 20 trading days before (a day
 --                  whose list was sent has a 'daily' hype_warning_message);
---                  only these rows of sent lists are evaluated
+--                  only these rows of sent lists are checked
 --   borrow_known:  1 = a 16:05 borrow_snapshot row of the ticker existed; then
 --                  borrow_in_file / borrow_available / borrow_available_capped /
---                  borrow_fee_pct are copied from it
+--                  borrow_fee_pct are copied from it (whether the stock was
+--                  borrowable at the warning, and at what fee)
 CREATE TABLE IF NOT EXISTS `hype_warning` (
   `Date` date NOT NULL,
   `Ticker` varchar(10) NOT NULL,
   `Name` varchar(100) DEFAULT NULL,
   `Rank` int DEFAULT NULL,
   `Mentions` int DEFAULT NULL,
-  `bucket` enum('nano','micro') NOT NULL,
   `market_cap` decimal(22,2) NOT NULL,
   `shares` bigint NOT NULL,
   `shares_source` enum('massive','edgar') NOT NULL,
@@ -316,41 +316,34 @@ CREATE TABLE IF NOT EXISTS `hype_warning` (
   PRIMARY KEY (`Date`,`Ticker`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- The check of a new warning (hype_warning.is_new = 1, list sent) after 20 trading days:
--- entry at the close of the warning day (Date), exit at the close of
--- exit_date, price return without dividends, splits from corporate_action
--- taken out (split_factor = new shares per old share in between).
---   outcome:        ok, or why there is no result: delisted (no close after
---                   last_close_date), no_price (entry or exit close
---                   missing), no_benchmark (IWM close missing), price_jump
---                   (a move above +300% or below -75% from one available
---                   close to the next without a known split, a data error in
---                   the study); only 'ok' rows count
---   ret_pct / iwm_ret_pct / excess_pct: return of the stock and of IWM over
+-- The check of a new warning (hype_warning.is_new = 1, list sent) after 20
+-- trading days: entry at the close of the warning day (Date), exit at the
+-- close of exit_date, price return without dividends, splits from
+-- corporate_action taken out (split_factor = new shares per old share in
+-- between), compared with SPY (the S&P 500) over the same days.
+--   outcome:        counted: ok, or last_close (no close on exit_date: the
+--                   stock stopped trading or was delisted, its last close on
+--                   last_close_date is the exit); not counted: missing_split
+--                   (a jump that looks like a split missing in corporate_action:
+--                   a usual split ratio without a jump in dollar volume; a
+--                   jump with a volume jump, e.g. a squeeze, is a real move),
+--                   no_price (no close on the warning day or none after it),
+--                   no_benchmark (SPY close missing); remark says why
+--   exit_close:     the close used as exit (on exit_date, or on last_close_date)
+--   ret_pct / spy_ret_pct / excess_pct: return of the stock and of SPY over
 --                   the same days, and their difference, in %
---   borrowable:     1 = in the IBKR file with shares available at the warning;
---                   0 = not, or not known (see hype_warning.borrow_known and
---                   borrow_available)
---   borrow_fee_avg_pct: mean 16:05 fee over the holding days (else the
---                   warning day's fee); borrow_days: calendar days held;
---   borrow_cost_pct: fee x days / 360; short_ret_pct: -ret_pct - borrow_cost_pct
 CREATE TABLE IF NOT EXISTS `hype_warning_eval` (
   `Date` date NOT NULL,
   `Ticker` varchar(10) NOT NULL,
   `exit_date` date NOT NULL,
-  `outcome` enum('ok','delisted','no_price','no_benchmark','price_jump') NOT NULL,
+  `outcome` enum('ok','last_close','missing_split','no_price','no_benchmark') NOT NULL,
   `entry_close` decimal(18,6) DEFAULT NULL,
   `exit_close` decimal(18,6) DEFAULT NULL,
   `split_factor` decimal(20,8) NOT NULL DEFAULT 1,
   `last_close_date` date DEFAULT NULL,
   `ret_pct` decimal(14,4) DEFAULT NULL,
-  `iwm_ret_pct` decimal(14,4) DEFAULT NULL,
+  `spy_ret_pct` decimal(14,4) DEFAULT NULL,
   `excess_pct` decimal(14,4) DEFAULT NULL,
-  `borrowable` tinyint(1) NOT NULL,
-  `borrow_fee_avg_pct` decimal(10,4) DEFAULT NULL,
-  `borrow_days` int DEFAULT NULL,
-  `borrow_cost_pct` decimal(14,4) DEFAULT NULL,
-  `short_ret_pct` decimal(14,4) DEFAULT NULL,
   `remark` varchar(200) DEFAULT NULL,
   `evaluated_utc` datetime NOT NULL,
   PRIMARY KEY (`Date`,`Ticker`)

@@ -22,7 +22,7 @@ All commands run from the project root (see [setup.md](setup.md#commands-of-ever
 - `collectors/market_data.py`: The nightly market data job: unadjusted day prices, splits and dividends from Massive, and share counts from SEC EDGAR filings for the collected tickers (see [Market Data](collectors.md#market-data)).
 - `collectors/shares.py`: The nightly share count / market cap snapshot from Massive, in a rotation (see [Share Count Rotation](collectors.md#share-count-rotation)).
 - `collectors/finra.py`: The nightly FINRA short data job: daily short volume and twice-monthly short interest for the collected tickers (see [FINRA Short Data](collectors.md#finra-short-data)).
-- `collectors/hype_warning.py`: The daily Telegram warning about Reddit-hyped stocks below $300M market cap, with their borrow data, and its monthly check against IWM after 20 trading days (see [Hype Warning](collectors.md#hype-warning)).
+- `collectors/hype_warning.py`: The daily Telegram warning about Reddit-hyped stocks below $50M market cap, with their borrow data, and its monthly check against the S&P 500 (SPY) after 20 trading days (see [Hype Warning](collectors.md#hype-warning)).
 - `collectors/market_sources.py`: The Massive and SEC EDGAR clients shared by the market data scripts (one pacing rule for all Massive calls).
 - `collectors/collector_common.py`: Helpers shared by all collectors (retry with backoff, logging, database connection, Telegram message, run log).
 
@@ -41,7 +41,7 @@ All commands run from the project root (see [setup.md](setup.md#commands-of-ever
 - `tests/test_borrow.py`: Unit tests for the borrow snapshot's file parsing, download fallback and insert logic (network and database are mocked).
 - `tests/test_market_data.py`, `tests/test_shares.py`, `tests/test_backfill.py`: Unit tests for the market data jobs and backfills: trading-day mapping, ticker spelling, Massive pacing and paging, never-overwrite inserts, the rotation rules and the market cap reconstruction (network and database are mocked).
 - `tests/test_finra.py`: Unit tests for the FINRA job and its backfill: trading calendar, settlement and publication dates, file parsing and symbol spelling, skipped and empty days, never-overwrite inserts and resuming (network and database are mocked).
-- `tests/test_hype_warning.py`: Unit tests for the hype warning: the selection rules, the point-in-time and split-safe market cap, the message texts, the check after 20 trading days with splits, delistings and missing prices, and that no message is sent twice (database and Telegram are mocked).
+- `tests/test_hype_warning.py`: Unit tests for the hype warning: the selection rules, the point-in-time and split-safe market cap, the message texts, the check after 20 trading days with splits, squeezes, missing splits, delistings and missing prices, and that no message is sent twice (database and Telegram are mocked).
 - `tests/test_cockpit_db.py`, `tests/test_cockpit_jobs.py`, `tests/test_cockpit_status.py`, `tests/test_cockpit_app.py`: Unit tests for the Pi-Cockpit's read-only query building and account check, the job allowlist and the refusal to start a running job, the status logic and the same-origin check for job starts.
 - `tests/test_backup.py`: Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
 

@@ -1,5 +1,6 @@
-"""Tests for hype_warning.py: selection like the study, point-in-time market cap,
-the messages, the check after 20 trading days and the never-twice sending.
+"""Tests for hype_warning.py: selection like the study (below $50M only),
+point-in-time market cap, the messages, the check against SPY after 20 trading
+days (squeezes, missing splits, delistings) and the never-twice sending.
 
 Database and Telegram are mocked; run with: python -m unittest
 """
@@ -41,14 +42,13 @@ def norm(sql):
 
 IN_RE = re.compile(r"IN \((%s(?:, %s)*)\)")
 
-WARNING_FIELDS = ("Date", "Ticker", "Name", "Rank", "Mentions", "bucket", "market_cap", "shares",
+WARNING_FIELDS = ("Date", "Ticker", "Name", "Rank", "Mentions", "market_cap", "shares",
                   "shares_source", "shares_asof", "close_price", "close_date", "is_new",
                   "borrow_known", "borrow_in_file", "borrow_available",
                   "borrow_available_capped", "borrow_fee_pct", "created_utc")
 EVAL_FIELDS = ("Date", "Ticker", "exit_date", "outcome", "entry_close", "exit_close",
-               "split_factor", "last_close_date", "ret_pct", "iwm_ret_pct", "excess_pct",
-               "borrowable", "borrow_fee_avg_pct", "borrow_days", "borrow_cost_pct",
-               "short_ret_pct", "remark", "evaluated_utc")
+               "split_factor", "last_close_date", "ret_pct", "spy_ret_pct", "excess_pct",
+               "remark", "evaluated_utc")
 MESSAGE_FIELDS = ("kind", "ref_date", "sent_utc", "text")
 
 
@@ -56,7 +56,7 @@ class FakeDb:
     def __init__(self):
         self.daily = []        # (Date, Rank, Ticker, Name, Mentions)
         self.runs = []
-        self.prices = []       # (Ticker, Date, source, close)
+        self.prices = []       # (Ticker, Date, source, close[, volume])
         self.shares = []       # (Ticker, Date, shares, ticker_type)
         self.ciks = []         # (Ticker, cik, valid_from)
         self.edgar = []        # (cik, accn, concept, period_end, shares, filed, form)
@@ -74,7 +74,10 @@ class FakeDb:
             (1,) for r in self.runs if (r["job"], r["collection_date"]) == (p[0], p[1])
             and r["start_utc"] >= p[2]][:1]
         h[norm(hw.CLOSES_SQL)] = lambda p, ins: [
-            r for r in self.prices if r[0] in ins and p[0] <= r[1] <= p[1] and r[3] is not None]
+            r[:4] for r in self.prices if r[0] in ins and p[0] <= r[1] <= p[1] and r[3] is not None]
+        h[norm(hw.PRICES_SQL)] = lambda p, ins: [
+            (*r, None) if len(r) == 4 else r for r in self.prices
+            if r[0] in ins and p[0] <= r[1] <= p[1] and r[3] is not None]
         h[norm(hw.SHARES_SQL)] = lambda p, ins: [
             r for r in self.shares if r[0] in ins and p[0] <= r[1] < p[1]]
         h[norm(TICKER_CIK_SQL)] = lambda p, ins: sorted(self.ciks)
@@ -83,31 +86,24 @@ class FakeDb:
         h[norm(hw.SPLITS_SQL)] = lambda p, ins: [r for r in self.splits if r[0] in ins]
         h[norm(hw.BORROW_SQL)] = lambda p, ins: [
             (r[1], r[2], r[3], r[4], r[5]) for r in self.borrow if r[0] == p[0] and r[1] in ins]
-        h[norm(hw.BORROW_FEES_SQL)] = lambda p, ins: [
-            (r[1], r[0], r[5]) for r in self.borrow
-            if r[1] in ins and r[2] == 1 and r[5] is not None and p[0] <= r[0] <= p[1]]
         h[norm(hw.RECENT_WARNED_SQL)] = lambda p, ins: sorted(
             {(w["Ticker"],) for w in self.warnings()
              if p[0] <= w["Date"] < p[1] and self.was_sent(w["Date"])})
         h[norm(hw.WARNINGS_SQL)] = lambda p, ins: [
-            tuple(w[k] for k in ("Date", "Ticker", "Name", "bucket", "market_cap", "is_new",
+            tuple(w[k] for k in ("Date", "Ticker", "Name", "market_cap", "is_new",
                                  "borrow_known", "borrow_in_file", "borrow_available",
                                  "borrow_available_capped", "borrow_fee_pct"))
-            for w in sorted(self.warnings(), key=lambda w: (w["bucket"], w["market_cap"]))
+            for w in sorted(self.warnings(), key=lambda w: (w["market_cap"], w["Ticker"]))
             if w["Date"] == p[0]]
         h[norm(hw.OPEN_WARNINGS_SQL)] = lambda p, ins: [
-            (w["Date"], w["Ticker"], w["borrow_in_file"], w["borrow_available"],
-             w["borrow_fee_pct"])
+            (w["Date"], w["Ticker"])
             for w in sorted(self.warnings(), key=lambda w: (w["Date"], w["Ticker"]))
             if w["is_new"] and (w["Date"], w["Ticker"]) not in self.tables["hype_warning_eval"]
             and w["Date"] < p[0] and self.was_sent(w["Date"])]
         h[norm(hw.EVALS_SQL)] = lambda p, ins: [
             tuple(e[k] for k in ("Date", "Ticker", "exit_date", "outcome", "excess_pct",
-                                 "borrowable", "short_ret_pct", "evaluated_utc",
-                                 "borrow_known", "borrow_in_file", "borrow_available"))
-            for e in sorted(({**w, **e} for e in self.evals() for w in self.warnings()
-                             if (w["Date"], w["Ticker"]) == (e["Date"], e["Ticker"])),
-                            key=lambda e: (e["exit_date"], e["Ticker"]))]
+                                 "last_close_date", "remark", "evaluated_utc"))
+            for e in sorted(self.evals(), key=lambda e: (e["exit_date"], e["Ticker"]))]
         h[norm(hw.MESSAGES_SQL)] = lambda p, ins: [
             (m["ref_date"], m["sent_utc"]) for m in self.messages() if m["kind"] == p[0]]
 
@@ -126,12 +122,11 @@ class FakeDb:
     def add_message(self, kind, ref_date, sent_utc=CREATED):
         self.tables["hype_warning_message"][(kind, ref_date)] = (kind, ref_date, sent_utc, "text")
 
-    def add_warning(self, day, ticker, bucket="nano", mcap=20e6, is_new=1, borrow=None,
-                    sent=True):
+    def add_warning(self, day, ticker, mcap=20e6, is_new=1, borrow=None, sent=True):
         if sent:
             self.add_message("daily", day)
         in_file, available, fee = borrow or (None, None, None)
-        row = (day, ticker, f"{ticker} Inc", 5, 100, bucket, Decimal(str(mcap)), 1, "massive",
+        row = (day, ticker, f"{ticker} Inc", 5, 100, Decimal(str(mcap)), 1, "massive",
                day, Decimal("1"), day, is_new, int(borrow is not None), in_file, available,
                0 if borrow else None, fee, CREATED)
         self.tables["hype_warning"][(day, ticker)] = row
@@ -265,12 +260,13 @@ class SelectionRulesTest(unittest.TestCase):
                            date(2026, 7, 1), "20-F")]
         self.assertIsNone(hw.edgar_record(foreign, TODAY))
 
-    def test_buckets(self):
-        self.assertEqual(hw.bucket_of(20e6), "nano")
-        self.assertEqual(hw.bucket_of(50e6), "micro")
-        self.assertEqual(hw.bucket_of(299e6), "micro")
-        self.assertIsNone(hw.bucket_of(300e6))
-        self.assertIsNone(hw.bucket_of(0.5e6))           # a measurement error
+    def test_only_below_fifty_million(self):
+        self.assertEqual(hw.MCAP_LIMIT, 50_000_000)
+        self.assertTrue(hw.is_listed(20e6))
+        self.assertTrue(hw.is_listed(49_999_999))
+        self.assertFalse(hw.is_listed(50e6))
+        self.assertFalse(hw.is_listed(120e6))           # $50M to $300M: not listed any more
+        self.assertFalse(hw.is_listed(0.5e6))           # a measurement error
 
     def test_new_means_not_listed_on_the_twenty_trading_days_before(self):
         first = hw.subtract_trading_days(TODAY, 20)
@@ -282,9 +278,9 @@ class SelectionRulesTest(unittest.TestCase):
 # Messages
 # --------------------------------------------------------------------------
 
-def warning(ticker, bucket="nano", mcap=20e6, is_new=1, known=1, in_file=1, available=5000,
+def warning(ticker, mcap=20e6, is_new=1, known=1, in_file=1, available=5000,
             fee="12.8", name=None):
-    return {"date": TODAY, "ticker": ticker, "name": name or f"{ticker} Corp", "bucket": bucket,
+    return {"date": TODAY, "ticker": ticker, "name": name or f"{ticker} Corp",
             "market_cap": Decimal(str(mcap)), "is_new": is_new, "borrow_known": known,
             "borrow_in_file": in_file if known else None,
             "borrow_available": available if known else None,
@@ -292,19 +288,25 @@ def warning(ticker, bucket="nano", mcap=20e6, is_new=1, known=1, in_file=1, avai
 
 
 class DailyMessageTest(unittest.TestCase):
-    def test_groups_new_marks_borrow_and_shortable_line(self):
+    def test_list_new_marks_borrow_look_back_and_shortable_line(self):
         text = hw.daily_message(TODAY, [
             warning("TINY"),
-            warning("MIDC", "micro", 120e6, is_new=0, in_file=0, available=None, fee=None,
+            warning("MIDC", 40e6, is_new=0, in_file=0, available=None, fee=None,
                     name="Mid & Co <Holdings>")])
-        self.assertIn("statistically likely to underperform", text)
-        self.assertIn("Market cap below $50M", text)
-        self.assertIn("Market cap $50M to $300M", text)
-        self.assertLess(text.index("TINY"), text.index("Market cap $50M to $300M"))
+        self.assertIn("with a market cap below $50M are statistically likely to "
+                      "underperform over the next 20 trading days", text)
+        self.assertNotIn("$300M", text)
+        self.assertNotIn("similar stocks without Reddit hype", text)
         self.assertIn("\U0001f195 <b>TINY</b> TINY Corp ($20M) \u00b7 borrowable, 12.8 % p.a.", text)
-        self.assertIn("<b>MIDC</b> Mid &amp; Co &lt;Holdings&gt; ($120M) \u00b7 not borrowable", text)
+        self.assertIn("<b>MIDC</b> Mid &amp; Co &lt;Holdings&gt; ($40M) \u00b7 not borrowable", text)
         self.assertNotIn("\U0001f195 <b>MIDC", text)
         self.assertIn("Shortable at IBKR now: TINY (12.8 % p.a.)", text)
+        # the look back, HTML-escaped for Telegram's parse mode
+        self.assertIn("Of 94 stocks below $50M market cap that newly entered the Reddit top 100 "
+                      "from Dec 2025 to Nov 2026, 81 % did worse than the S&amp;P 500 over the "
+                      "next 20 trading days (median: 30 points worse). A look back, not a "
+                      "forecast for a single stock.", text)
+        self.assertNotIn("S&P", text)
         self.assertIn("Single stocks can still rise sharply", text)
         self.assertIn("not a recommendation", text)
 
@@ -343,90 +345,57 @@ class DailyMessageTest(unittest.TestCase):
         self.assertLessEqual(len(text), hw.MESSAGE_LIMIT)
         self.assertIn("more (see hype_warning)", text)
         self.assertIn("Shortable at IBKR now:", text)
+        self.assertIn("A look back", text)
 
 
 class MonthlyMessageTest(unittest.TestCase):
-    def ev(self, excess, outcome="ok", borrowable=0, short=None, exit_date=date(2026, 12, 15),
-           known=1, in_file=None, available=None):
-        in_file = borrowable if in_file is None else in_file
-        return {"exit_date": exit_date, "outcome": outcome,
+    def ev(self, excess, outcome="ok", ticker="TINY", exit_date=date(2026, 12, 15),
+           last_close=None):
+        return {"ticker": ticker, "exit_date": exit_date, "outcome": outcome,
                 "excess_pct": None if excess is None else Decimal(str(excess)),
-                "borrowable": borrowable, "borrow_known": known,
-                "borrow_in_file": in_file if known else None,
-                "borrow_available": 5000 if borrowable else available,
-                "short_ret_pct": None if short is None else Decimal(str(short))}
+                "last_close_date": last_close, "remark": None}
 
     def test_no_finished_warning_no_message(self):
         self.assertIsNone(hw.monthly_message(date(2026, 12, 1), [], [], 0))
 
-    def test_figures_small_sample_and_short_result(self):
-        evals = [self.ev(-20), self.ev(-5, borrowable=1, short=3.5), self.ev(10),
-                 self.ev(None, "delisted")]
+    def test_figures_against_the_s_and_p_500_and_small_sample(self):
+        evals = [self.ev(-20, ticker="AAA"), self.ev(-5, ticker="BBB"), self.ev(10, ticker="CCC"),
+                 self.ev(-60, "last_close", "GONE", last_close=date(2026, 12, 3)),
+                 self.ev(None, "missing_split", "SPLT"), self.ev(None, "no_price", "NOPR")]
         text = hw.monthly_message(date(2026, 12, 1), evals, evals, 1)
         self.assertIn("check of December 2026", text)
-        self.assertIn("Warnings finished (20 trading days after the warning): 4, with a result: 3", text)
-        self.assertIn("Trailed IWM: 2 of 3 (67 %)", text)
-        self.assertIn("median \u22125.0 pp, mean \u22125.0 pp", text)
-        self.assertIn("Not counted: 1 with no prices any more (delisted or halted)", text)
+        self.assertIn("Warnings finished (20 trading days after the warning): 6, counted: 4", text)
+        self.assertIn("Did worse than the S&amp;P 500: 3 of 4 (75 %)", text)
+        self.assertIn("Difference to the S&amp;P 500: median \u221212.5 points, "
+                      "mean \u221218.8 points", text)
+        self.assertIn("Counted with their last close (stopped trading or delisted): "
+                      "GONE (last close 2026-12-03)", text)
+        self.assertIn("Not counted: SPLT (looks like a split missing in the data), "
+                      "NOPR (no close after the warning day)", text)
         self.assertIn("Still waiting for prices: 1", text)
-        self.assertIn("Borrowable at the warning: 1, short result for 1\n"
-                      "Hypothetical short after borrow fee: "
-                      "median +3.5 %, mean +3.5 %, 1 of 1 with a gain", text)
-        self.assertIn("Too few results to conclude anything", text)
-        self.assertIn("matched control group", text)
+        self.assertIn("Too few to conclude anything (fewer than 20 counted).", text)
+        self.assertNotIn("IWM", text)
+        self.assertNotIn("short", text.lower())
+        self.assertNotIn("orrow", text)
         self.assertNotIn("earlier months", text)
 
-    def test_borrowable_warning_without_a_result_is_counted_as_borrowable(self):
-        delisted = [self.ev(None, "delisted", borrowable=1)]
-        text = hw.monthly_message(date(2026, 12, 1), delisted, delisted, 0)
-        self.assertIn("Borrowable at the warning: 1, short result for 0", text)
-        self.assertNotIn("Hypothetical short", text)
-
-        evals = delisted + [self.ev(-5, borrowable=1, short=3.5),
-                            self.ev(-7, borrowable=1), self.ev(4)]    # -7: fee not known
-        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
-        self.assertIn("Borrowable at the warning: 3, short result for 1", text)
-        self.assertIn("median +3.5 %, mean +3.5 %, 1 of 1 with a gain", text)
-
-    def test_no_borrowable_warning(self):
-        evals = [self.ev(-5), self.ev(None, "delisted")]
-        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
-        self.assertIn("Borrowable at the warning: none", text)
-        self.assertNotIn("no borrow data", text)
-        self.assertNotIn("Hypothetical short", text)
-
-    def borrowable_line(self, evals):
-        text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
-        return next(x for x in text.splitlines() if x.startswith("Borrowable at the warning"))
-
-    def test_unknown_borrow_data_is_not_reported_as_not_borrowable(self):
-        no_row = self.ev(-5, known=0)
-        not_given = self.ev(-5, in_file=1, available=None)
-        no_shares = self.ev(-5, in_file=1, available=0)
-        self.assertEqual(self.borrowable_line([no_row, not_given]),
-                         "Borrowable at the warning: unknown, no borrow data for 2")
-        self.assertEqual(self.borrowable_line([no_row, no_shares]),
-                         "Borrowable at the warning: none, no borrow data for 1")
-        self.assertEqual(
-            self.borrowable_line([no_row, no_shares, self.ev(-5, borrowable=1, short=2)]),
-            "Borrowable at the warning: 1, short result for 1, no borrow data for 1")
-
-    def test_since_the_start_separates_warnings_without_a_result(self):
-        evals = [self.ev(-20), self.ev(5), self.ev(None, "delisted")]
+    def test_since_the_start(self):
+        evals = [self.ev(-20), self.ev(5), self.ev(None, "missing_split")]
         text = hw.monthly_message(date(2026, 12, 1), evals[:1], evals, 0)
-        self.assertIn("Since the start: 3 finished, 2 with a result; of these 50 % trailed IWM, "
-                      "median \u22127.5 pp", text)
+        self.assertIn("Since the start: 3 finished, 2 counted; 50 % did worse than the "
+                      "S&amp;P 500, median \u22127.5 points", text)
 
     def test_results_of_earlier_months_are_named(self):
-        evals = [self.ev(-20), self.ev(None, "delisted", exit_date=date(2026, 11, 27))]
+        evals = [self.ev(-20), self.ev(None, "no_price", exit_date=date(2026, 11, 27))]
         text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
         self.assertIn("Included from earlier months (not reported before): 1", text)
 
-    def test_only_missing_prices_is_still_reported(self):
-        evals = [self.ev(None, "no_price")]
+    def test_only_not_counted_is_still_reported(self):
+        evals = [self.ev(None, "no_benchmark", "NOBM")]
         text = hw.monthly_message(date(2026, 12, 1), evals, evals, 0)
-        self.assertIn("Warnings finished (20 trading days after the warning): 1, with a result: 0", text)
-        self.assertIn("1 with a price missing", text)
+        self.assertIn("Warnings finished (20 trading days after the warning): 1, counted: 0", text)
+        self.assertIn("Not counted: NOBM (no S&amp;P 500 (SPY) close)", text)
+        self.assertNotIn("Did worse", text)
 
 
 # --------------------------------------------------------------------------
@@ -437,100 +406,133 @@ ENTRY = date(2026, 11, 2)
 EXIT = hw.add_trading_days(ENTRY, 20)
 
 
-def series(first, last, value):
-    return {d: Decimal(str(value)) for d in hw.trading_days(first, last)}
+def series(first, last, close, volume=100_000):
+    """{date: (close, volume)} on the trading days first..last."""
+    return {d: (Decimal(str(close)), Decimal(str(volume))) for d in hw.trading_days(first, last)}
+
+
+def set_from(prices, day, close, volume=None):
+    for d in list(prices):
+        if d >= day:
+            prices[d] = (Decimal(str(close)),
+                         prices[d][1] if volume is None else Decimal(str(volume)))
 
 
 class EvaluateTest(unittest.TestCase):
     def setUp(self):
-        self.iwm = series(ENTRY, EXIT + timedelta(days=20), 200)
-        self.iwm[EXIT] = Decimal("210")                 # +5 %
-        self.w = {"date": ENTRY, "ticker": "TINY", "borrow_in_file": 1, "borrow_available": 5000,
-                  "borrow_fee_pct": Decimal("36")}
+        self.spy = {d: c for d, (c, _) in series(ENTRY, EXIT + timedelta(days=20), 600).items()}
+        self.spy[EXIT] = Decimal("630")                 # +5 %
+        self.w = {"date": ENTRY, "ticker": "TINY"}
+        self.late = hw.add_trading_days(EXIT, hw.PRICE_GRACE_TRADING_DAYS + 1)
+        # closes of the days before the warning, for the volume comparison
+        self.before = series(hw.subtract_trading_days(ENTRY, 10),
+                             hw.subtract_trading_days(ENTRY, 1), 2)
 
-    def evaluate(self, closes, today=None, splits=(), fees=None, w=None):
-        return hw.evaluate(w or self.w, today or EXIT + timedelta(days=1), closes, self.iwm,
-                           list(splits), fees or {}, CREATED)
+    def evaluate(self, prices, today=None, splits=()):
+        row = hw.evaluate(self.w, today or EXIT + timedelta(days=1), {**self.before, **prices},
+                          self.spy, list(splits), CREATED)
+        return None if row is None else dict(zip(EVAL_FIELDS, row))
 
     def test_not_due_before_the_exit_close(self):
         self.assertEqual(EXIT, date(2026, 12, 1))      # Thanksgiving is skipped
         self.assertIsNone(self.evaluate(series(ENTRY, EXIT, 2), today=EXIT))
 
-    def test_return_against_iwm_with_reverse_split_and_borrow_cost(self):
-        closes = series(ENTRY, EXIT, 2)
+    def test_return_against_spy_with_a_known_reverse_split(self):
+        prices = series(ENTRY, EXIT, 2)
         split_day = date(2026, 11, 16)
-        for d in closes:
-            if d >= split_day:
-                closes[d] = Decimal("15")                # 1-for-10: 1.50 before the split
-        row = dict(zip(EVAL_FIELDS, self.evaluate(closes, splits=[(split_day, 0.1)],
-                                                  fees={ENTRY: Decimal("30"), EXIT: Decimal("42")})))
+        set_from(prices, split_day, 15, 10_000)         # 1-for-10: 1.50 before the split
+        row = self.evaluate(prices, splits=[(split_day, 0.1)])
         self.assertEqual(row["outcome"], "ok")
         self.assertEqual(row["exit_date"], EXIT)
+        self.assertEqual((row["entry_close"], row["exit_close"]), (Decimal("2"), Decimal("15")))
         self.assertEqual(row["ret_pct"], Decimal("-25.0"))
-        self.assertEqual(row["iwm_ret_pct"], Decimal("5.0"))
+        self.assertEqual(row["spy_ret_pct"], Decimal("5.0"))
         self.assertEqual(row["excess_pct"], Decimal("-30.0"))
         self.assertEqual(row["split_factor"], Decimal("0.1"))
-        self.assertEqual(row["borrowable"], 1)
-        self.assertEqual(row["borrow_fee_avg_pct"], Decimal("36.0"))
-        self.assertEqual(row["borrow_days"], 29)
-        self.assertEqual(row["borrow_cost_pct"], Decimal("2.9"))     # 36 % x 29 / 360
-        self.assertEqual(row["short_ret_pct"], Decimal("22.1"))
 
-    def test_not_borrowable_has_no_short_result(self):
-        w = {**self.w, "borrow_in_file": 0, "borrow_available": None}
-        row = dict(zip(EVAL_FIELDS, self.evaluate(series(ENTRY, EXIT, 2), w=w)))
-        self.assertEqual((row["borrowable"], row["short_ret_pct"], row["borrow_cost_pct"]),
-                         (0, None, None))
-        self.assertEqual(row["excess_pct"], Decimal("-5.0"))
+    def test_real_squeeze_counts(self):
+        # +417 % in a day on 500x the usual volume (like a real squeeze): a real move
+        prices = series(ENTRY, EXIT, 7.02, 100_000)
+        set_from(prices, date(2026, 11, 16), 36.29, 78_000_000)
+        set_from(prices, date(2026, 11, 17), 30, 5_000_000)
+        row = self.evaluate(prices)
+        self.assertEqual(row["outcome"], "ok")
+        self.assertEqual(row["exit_close"], Decimal("30"))
+        self.assertAlmostEqual(float(row["excess_pct"]), (30 / 7.02 - 1.05) * 100, places=3)
 
-    def test_missing_exit_close_waits_then_counts_as_delisted(self):
-        closes = series(ENTRY, date(2026, 11, 20), 2)       # nothing after 20 November
-        self.assertIsNone(self.evaluate(closes))
-        late = hw.add_trading_days(EXIT, hw.PRICE_GRACE_TRADING_DAYS + 1)
-        row = dict(zip(EVAL_FIELDS, self.evaluate(closes, today=late)))
-        self.assertEqual(row["outcome"], "delisted")
-        self.assertEqual(row["last_close_date"], date(2026, 11, 20))
+    def test_missing_reverse_split_is_not_counted(self):
+        # x10 in a day while the dollar volume stays the same: a 1-for-10 split
+        # that corporate_action does not have
+        prices = series(ENTRY, EXIT, 0.2, 1_000_000)
+        set_from(prices, date(2026, 11, 16), 2.0, 100_000)
+        row = self.evaluate(prices)
+        self.assertEqual(row["outcome"], "missing_split")
         self.assertIsNone(row["excess_pct"])
+        self.assertIn("2026-11-13..2026-11-16: x10 without a known split", row["remark"])
+        # the same jump with the split known is an ordinary result
+        known = self.evaluate(prices, splits=[(date(2026, 11, 16), 0.1)])
+        self.assertEqual((known["outcome"], known["ret_pct"]), ("ok", Decimal("0.0")))
 
-    def test_exit_close_missing_with_later_prices_is_no_price(self):
-        closes = series(ENTRY, EXIT + timedelta(days=10), 2)
-        del closes[EXIT]
-        late = hw.add_trading_days(EXIT, hw.PRICE_GRACE_TRADING_DAYS + 1)
-        row = dict(zip(EVAL_FIELDS, self.evaluate(closes, today=late)))
-        self.assertEqual(row["outcome"], "no_price")
-
-    def test_missing_entry_close(self):
-        closes = series(ENTRY, EXIT, 2)
-        del closes[ENTRY]
-        late = hw.add_trading_days(EXIT, hw.PRICE_GRACE_TRADING_DAYS + 1)
-        self.assertEqual(self.evaluate(closes, today=late)[3], "no_price")
-
-    def test_missing_benchmark(self):
-        del self.iwm[EXIT]
-        self.assertIsNone(self.evaluate(series(ENTRY, EXIT, 2)))
-        late = hw.add_trading_days(EXIT, hw.PRICE_GRACE_TRADING_DAYS + 1)
-        self.assertEqual(self.evaluate(series(ENTRY, EXIT, 2), today=late)[3], "no_benchmark")
-
-    def test_unexplained_jump_is_a_data_error_not_a_result(self):
-        closes = series(ENTRY, EXIT, 2)
-        for d in closes:
-            if d >= date(2026, 11, 16):
-                closes[d] = Decimal("20")                 # a split missing in corporate_action
-        row = self.evaluate(closes)
-        self.assertEqual(row[3], "price_jump")
-        self.assertIsNone(row[10])
+    def test_jump_at_an_unusual_ratio_is_a_real_move(self):
+        prices = series(ENTRY, EXIT, 2, 100_000)
+        set_from(prices, date(2026, 11, 16), 0.28, 1_000)      # -86 % (1/7.1): no usual split
+        row = self.evaluate(prices)
+        self.assertEqual(row["outcome"], "ok")
+        self.assertEqual(row["ret_pct"], Decimal("-86.0"))
 
     def test_jump_across_days_without_a_close_is_checked_with_the_splits_in_between(self):
-        closes = series(ENTRY, EXIT, 2)
-        for d in closes:
-            if d >= date(2026, 11, 18):
-                closes[d] = Decimal("40")                 # 1-for-20, executed during a halt
-        del closes[date(2026, 11, 16)], closes[date(2026, 11, 17)]
-        row = dict(zip(EVAL_FIELDS, self.evaluate(closes)))
-        self.assertEqual((row["outcome"], row["excess_pct"]), ("price_jump", None))
+        prices = series(ENTRY, EXIT, 2, 100_000)
+        set_from(prices, date(2026, 11, 18), 40, 5_000)        # 1-for-20 during a halt
+        del prices[date(2026, 11, 16)], prices[date(2026, 11, 17)]
+        row = self.evaluate(prices)
+        self.assertEqual((row["outcome"], row["excess_pct"]), ("missing_split", None))
         self.assertIn("2026-11-13..2026-11-18", row["remark"])
-        known = dict(zip(EVAL_FIELDS, self.evaluate(closes, splits=[(date(2026, 11, 17), 0.05)])))
+        known = self.evaluate(prices, splits=[(date(2026, 11, 17), 0.05)])
         self.assertEqual((known["outcome"], known["ret_pct"]), ("ok", Decimal("0.0")))
+
+    def test_delisted_stock_counts_with_its_last_close(self):
+        prices = series(ENTRY, date(2026, 11, 20), 2)          # nothing after 20 November
+        set_from(prices, date(2026, 11, 19), 1.2)
+        set_from(prices, date(2026, 11, 20), 0.5)              # -58 %: no usual split ratio
+        self.assertIsNone(self.evaluate(prices))               # waits for a late price
+        row = self.evaluate(prices, today=self.late)
+        self.assertEqual(row["outcome"], "last_close")
+        self.assertEqual((row["last_close_date"], row["exit_close"]),
+                         (date(2026, 11, 20), Decimal("0.5")))
+        self.assertEqual(row["ret_pct"], Decimal("-75.0"))
+        self.assertEqual(row["excess_pct"], Decimal("-80.0"))   # SPY to the exit day
+        self.assertIn("last close 2026-11-20 used", row["remark"])
+
+    def test_exit_close_missing_with_later_prices_uses_the_last_close_before(self):
+        prices = series(ENTRY, EXIT + timedelta(days=10), 2)
+        del prices[EXIT]
+        row = self.evaluate(prices, today=self.late)
+        self.assertEqual((row["outcome"], row["last_close_date"]),
+                         ("last_close", date(2026, 11, 30)))
+
+    def test_no_close_after_the_warning_day_is_not_counted(self):
+        prices = series(ENTRY, ENTRY, 2)
+        row = self.evaluate(prices, today=self.late)
+        self.assertEqual((row["outcome"], row["excess_pct"]), ("no_price", None))
+
+    def test_missing_entry_close(self):
+        prices = series(ENTRY, EXIT, 2)
+        del prices[ENTRY]
+        self.assertEqual(self.evaluate(prices, today=self.late)["outcome"], "no_price")
+
+    def test_missing_benchmark(self):
+        del self.spy[EXIT]
+        self.assertIsNone(self.evaluate(series(ENTRY, EXIT, 2)))
+        self.assertEqual(self.evaluate(series(ENTRY, EXIT, 2), today=self.late)["outcome"],
+                         "no_benchmark")
+
+    def test_usual_split_ratios(self):
+        for ratio in (2, 0.5, 10, 0.1, 0.05, 1 / 30, 9.3):
+            with self.subTest(ratio=ratio):
+                self.assertTrue(hw.usual_split(ratio))
+        for ratio in (7, 1 / 7, 0.14, 13.6, 2.4):
+            with self.subTest(ratio=ratio):
+                self.assertFalse(hw.usual_split(ratio))
 
 
 # --------------------------------------------------------------------------
@@ -568,13 +570,15 @@ class RunTest(unittest.TestCase):
             (day, 5, "SPYX", "Some Index ETF Trust", 200),
             (day, 6, "NEWT", "Newly Listed", 150),
             (day, 7, "RSPL", "Reverse Split Ltd", 120),
+            (day, 8, "MCRO", "Micro Cap Inc", 110),
             (day, 101, "DEEP", "Rank 101 Inc", 5),
         ]
         db.prices += [(t, prev, "massive", Decimal(c)) for t, c in (
             ("BIGG", "10"), ("TINY", "2"), ("MIDC", "5"), ("DD", "1"), ("SPYX", "1"),
-            ("RSPL", "3"), ("DEEP", "1"), ("IWM", "200"))]
+            ("RSPL", "3"), ("MCRO", "5"), ("DEEP", "1"), ("SPY", "600"))]
         db.shares += [("BIGG", prev, 1_000_000_000, "CS"), ("TINY", prev, 10_000_000, "CS"),
-                      ("MIDC", prev, 20_000_000, "CS"), ("DD", prev, 1_000_000, "CS"),
+                      ("MIDC", prev, 8_000_000, "CS"), ("DD", prev, 1_000_000, "CS"),
+                      ("MCRO", prev, 20_000_000, "CS"),
                       ("SPYX", prev, None, "ETF"), ("DEEP", prev, 1_000_000, "CS")]
         db.ciks += [("RSPL", 777, date(2026, 1, 1))]
         db.edgar += [(777, "a1", "dei:EntityCommonStockSharesOutstanding", date(2026, 11, 30),
@@ -603,11 +607,11 @@ class RunTest(unittest.TestCase):
     def test_builds_the_list_and_sends_it_once_with_sound(self):
         self.assertEqual(self.run_main(), 0)
         listed = {w["Ticker"]: w for w in self.db.warnings()}
-        # BIGG too big, DD ambiguous, SPYX an ETF, NEWT without share count, DEEP not top 100
+        # BIGG too big, MCRO $100M (not below $50M), DD ambiguous, SPYX an ETF,
+        # NEWT without share count, DEEP not top 100
         self.assertEqual(set(listed), {"TINY", "MIDC", "RSPL"})
-        self.assertEqual(listed["TINY"]["bucket"], "nano")
         self.assertEqual(listed["TINY"]["market_cap"], Decimal("20000000.0"))
-        self.assertEqual(listed["MIDC"]["bucket"], "micro")
+        self.assertEqual(listed["MIDC"]["market_cap"], Decimal("40000000.0"))
         # the EDGAR count from before the 1-for-10 split, carried across it
         self.assertEqual((listed["RSPL"]["shares"], listed["RSPL"]["shares_source"],
                           listed["RSPL"]["market_cap"]), (5_000_000, "edgar", Decimal("15000000.0")))
@@ -624,6 +628,8 @@ class RunTest(unittest.TestCase):
         text = data["text"]
         self.assertIn("Mid &amp; Co", text)
         self.assertIn("Shortable at IBKR now: RSPL (0.8 % p.a.), TINY (12.8 % p.a.)", text)
+        self.assertIn("81 % did worse than the S&amp;P 500", text)
+        self.assertNotIn("MCRO", text)
         (message,) = self.db.messages()
         self.assertEqual((message["kind"], message["ref_date"]), ("daily", TODAY))
         (run,) = self.runs()
@@ -680,7 +686,7 @@ class RunTest(unittest.TestCase):
         entry = date(2026, 11, 30)
         self.db.add_warning(entry, "OLDA")
         for d in hw.trading_days(entry, date(2026, 12, 31)):
-            self.db.prices += [("IWM", d, "massive_backfill", Decimal("200")),
+            self.db.prices += [("SPY", d, "massive_backfill", Decimal("600")),
                                ("OLDA", d, "massive", Decimal("10"))]
         self.seed(jan4)
         self.db.unrecordable = {"monthly"}
@@ -717,7 +723,7 @@ class RunTest(unittest.TestCase):
         self.db.add_warning(entry, "OLDA")
         self.db.splits += [("OLDA", split_day, Decimal("10"), Decimal("1"))] * 2
         for d in hw.trading_days(entry, exit_):
-            self.db.prices += [("IWM", d, "massive_backfill", Decimal("200")),
+            self.db.prices += [("SPY", d, "massive_backfill", Decimal("600")),
                                ("OLDA", d, "massive", Decimal("20" if d >= split_day else "2"))]
         self.assertEqual(self.run_main(), 0)
         (row,) = self.db.evals()
@@ -823,12 +829,17 @@ class RunTest(unittest.TestCase):
         self.assertEqual(exit_, date(2026, 12, 29))
         self.db.add_warning(entry, "OLDA", borrow=(1, 1000, Decimal("36")))
         self.db.add_warning(entry, "OLDB")
+        self.db.add_warning(entry, "GONE")               # stops trading on 11 December:
+        # its last close is used only after the grace for a late exit price
         self.db.add_warning(entry, "OLDC", is_new=0)     # only new warnings are checked
         for d in hw.trading_days(entry, jan4 - timedelta(days=1)):
-            self.db.prices += [("IWM", d, "massive", Decimal("200")),
+            self.db.prices += [("SPY", d, "massive", Decimal("600")),
                                ("OLDA", d, "massive", Decimal("10")),
                                ("OLDB", d, "massive", Decimal("10"))]
-        self.db.prices += [("IWM", exit_, "massive_backfill", Decimal("1"))]   # live row wins
+            if d <= date(2026, 12, 11):
+                self.db.prices.append(("GONE", d, "massive", Decimal("4" if d == date(2026, 12, 11)
+                                                                  else "10")))
+        self.db.prices += [("SPY", exit_, "massive_backfill", Decimal("1"))]   # live row wins
         self.db.prices = [p for p in self.db.prices
                           if not (p[0] in ("OLDA", "OLDB") and p[1] == exit_)]
         self.db.prices += [("OLDA", exit_, "massive", Decimal("8")),
@@ -837,15 +848,16 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.run_main(utc(2027, 1, 4, 15, 15)), 0)
         evals = {e["Ticker"]: e for e in self.db.evals()}
         self.assertEqual(set(evals), {"OLDA", "OLDB"})
-        self.assertEqual(evals["OLDA"]["excess_pct"], Decimal("-20.0"))
-        self.assertEqual(evals["OLDA"]["borrow_cost_pct"], Decimal("2.9"))   # 36 % x 29 / 360
-        self.assertEqual(evals["OLDA"]["short_ret_pct"], Decimal("17.1"))
+        self.assertEqual((evals["OLDA"]["excess_pct"], evals["OLDA"]["spy_ret_pct"]),
+                         (Decimal("-20.0"), Decimal("0.0")))
         self.assertEqual(evals["OLDB"]["excess_pct"], Decimal("10.0"))
         monthly = [t for t in self.sent_texts() if "check of December 2026" in t]
         self.assertEqual(len(monthly), 1)
-        self.assertIn("Trailed IWM: 1 of 2 (50 %)", monthly[0])
-        self.assertIn("Borrowable at the warning: 1, short result for 1, no borrow data for 1",
+        self.assertIn("Warnings finished (20 trading days after the warning): 2, counted: 2",
                       monthly[0])
+        self.assertIn("Did worse than the S&amp;P 500: 1 of 2 (50 %)", monthly[0])
+        self.assertIn("Still waiting for prices: 1", monthly[0])
+        self.assertNotIn("orrow", monthly[0])
         self.assertIn(("monthly", jan4), {(m["kind"], m["ref_date"]) for m in self.db.messages()})
         # the next run that day sends neither again
         calls = self.post.call_count
@@ -865,7 +877,7 @@ class RunTest(unittest.TestCase):
         self.db.add_warning(entry, "OLDA")
         self.db.add_warning(entry, "GONE")                # delisted: no exit price
         for d in hw.trading_days(entry, date(2027, 1, 29)):
-            self.db.prices.append(("IWM", d, "massive_backfill", Decimal("200")))
+            self.db.prices.append(("SPY", d, "massive_backfill", Decimal("600")))
             if d <= date(2026, 12, 29):
                 self.db.prices.append(("OLDA", d, "massive", Decimal("10")))
             if d <= date(2026, 12, 11):
@@ -883,14 +895,15 @@ class RunTest(unittest.TestCase):
 
         self.assertEqual(self.run_at(2027, 1, 7, 15, 15), 0)
         self.assertEqual({e["Ticker"]: e["outcome"] for e in self.db.evals()},
-                         {"OLDA": "ok", "GONE": "delisted"})
+                         {"OLDA": "ok", "GONE": "last_close"})
         self.assertEqual(len(self.monthly_texts()), 1)
 
         self.assertEqual(self.run_at(2027, 2, 1, 15, 15), 0)
         (_, february) = self.monthly_texts()
         self.assertIn("check of January 2027", february)
-        self.assertIn("Warnings finished (20 trading days after the warning): 1, with a result: 0", february)
-        self.assertIn("Not counted: 1 with no prices any more", february)
+        self.assertIn("Warnings finished (20 trading days after the warning): 1, counted: 1", february)
+        self.assertIn("Counted with their last close (stopped trading or delisted): "
+                      "GONE (last close 2026-12-11)", february)
         self.assertIn("Included from earlier months (not reported before): 1", february)
 
         self.assertEqual(self.run_at(2027, 3, 1, 15, 15), 0)
@@ -900,7 +913,7 @@ class RunTest(unittest.TestCase):
         # The January message covered December; the February one was never sent.
         self.db.add_message("monthly", date(2027, 1, 4), datetime(2027, 1, 6, 15, 15))
         ok = ("ok", None, None, Decimal("1"), None, Decimal("-9"), Decimal("1"), Decimal("-10"),
-              0, None, None, None, None, None)
+              None)
         for entry, ticker, exit_, evaluated in (
                 (date(2026, 11, 30), "SEEN", date(2026, 12, 29), datetime(2026, 12, 30, 15, 15)),
                 (date(2026, 12, 3), "LOST", date(2027, 1, 4), datetime(2027, 1, 5, 15, 15))):
@@ -909,7 +922,7 @@ class RunTest(unittest.TestCase):
                 entry, ticker, exit_, *ok, evaluated)
         self.assertEqual(self.run_at(2027, 3, 1, 15, 15), 1)      # no collection that day
         (march,) = self.monthly_texts()
-        self.assertIn("Warnings finished (20 trading days after the warning): 1, with a result: 1", march)
+        self.assertIn("Warnings finished (20 trading days after the warning): 1, counted: 1", march)
         self.assertIn("Included from earlier months (not reported before): 1", march)
 
 

@@ -69,7 +69,7 @@ JOBS = (
         log_jobs=("borrow_2145",)),
     Job("hype_warning", "Hype warning", "collectors/hype_warning.py",
         schedule="daily 16:15 and 18:15",
-        description="Telegram warning about Reddit-hyped nano and micro caps, and its "
+        description="Telegram warning about Reddit-hyped stocks below $50M, and its "
                     "monthly check. A list that is sent already is not sent again.",
         log_jobs=("hype_warning",)),
     Job("finra", "FINRA short data", "collectors/finra.py",

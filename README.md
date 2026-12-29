@@ -9,7 +9,7 @@ The platform apewisdom.io provides this sentiment data via its API endpoints. Th
 ### The Solution
 To be able to analyze these market dynamics over the long term, this project implements a Relational Data Warehouse. Through a daily, automated script, the data is fetched and historicized to build a consistent database. This historical data storage enables analyses of trends, correlations, and market participant behavior either visually via a Grafana dashboard or programmatically through statistical models using the custom FastAPI interface.
 
-Next to the daily Reddit mentions, nightly jobs store the borrow fee and availability from Interactive Brokers, prices, splits, dividends and share counts from Massive and SEC EDGAR, and FINRA short data for the collected tickers. On trading days a Telegram message warns about Reddit-hyped stocks below $300M market cap, which in the past trailed comparable stocks, and checks the warnings once a month. A small web app on the Pi, the Pi-Cockpit, shows the job status, starts jobs and browses the database read-only.
+Next to the daily Reddit mentions, nightly jobs store the borrow fee and availability from Interactive Brokers, prices, splits, dividends and share counts from Massive and SEC EDGAR, and FINRA short data for the collected tickers. On trading days a Telegram message warns about Reddit-hyped stocks below $50M market cap, which in the past mostly did worse than the S&P 500, and checks the warnings once a month. A small web app on the Pi, the Pi-Cockpit, shows the job status, starts jobs and browses the database read-only.
 
 ![Grafana Dashboard Example for Apple Inc.](docs/images/Grafana_Dashboard_AAPL-1.png)
 

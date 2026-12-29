@@ -1,33 +1,32 @@
-"""Daily Telegram warning about Reddit-hyped nano and micro caps, and its monthly check.
+"""Daily Telegram warning about Reddit-hyped stocks below $50M market cap, and its monthly check.
 
-An earlier study of the collected data (Nov 2025 to Dec 2026) found that
-stocks in the Reddit top 100 with a market cap below $300M trailed comparable
-stocks without Reddit hype over the next 20 trading days: below $50M by about
-22 percentage points, from $50M to $300M by about 10 (matched control group of
-the same size, volatility and run-up). This job turns that into a warning
-before buying; it is not a trading signal.
+A look back over the collected data found that of 94 stocks below $50M market
+cap that newly entered the Reddit top 100 from Dec 2025 to Nov 2026, 81 % did
+worse than the S&P 500 over the next 20 trading days (median: 30 percentage
+points worse); from $50M up the effect was not proven. This job turns that
+into a warning before buying; it is not a trading signal.
 
 Run after the 16:05 borrow snapshot on every day (cron 16:15, and 18:15 after
 the 18:00 fallback collection); on days without US trading it only logs a
 skipped run. One run:
 
-1. Evaluates every warning whose 20 trading days are over: entry is the close
-   of the warning day, exit the close 20 trading days later (splits from
-   corporate_action taken out), compared with IWM over the same days, and,
-   for stocks that were borrowable, the borrow fee over the holding time.
-   Missing prices, delistings and unexplained price jumps get their own
-   outcome and are never counted as a hit.
+1. Checks every warning whose 20 trading days are over: entry is the close of
+   the warning day, exit the close 20 trading days later (splits from
+   corporate_action taken out), compared with SPY over the same days. A stock
+   that stopped trading before the exit day counts with its last close and is
+   named; a jump that looks like a split missing in the data, and a stock
+   without any close after the warning day, are not counted and are named.
 2. On the first trading days of a month sends the result of the warnings that
    finished in the month before, and of earlier ones that no monthly message
    has reported yet (no message when there are none).
 3. Builds today's list (unless it is stored already): today's Reddit top 100
    without ETFs and word-like tickers, with a market cap (newest known share
-   count x newest unadjusted close before today, split-safe) below $300M,
-   in two groups (below $50M, $50M to $300M), each with its borrow data from
-   the 16:05 snapshot. A ticker that no message sent in the 20 trading days
-   before named is new. The list is stored in hype_warning.
+   count x newest unadjusted close before today, split-safe) below $50M, each
+   with its borrow data from the 16:05 snapshot. A ticker that no message sent
+   in the 20 trading days before named is new. The list is stored in
+   hype_warning.
 4. Sends today's list when it has a new ticker and was not sent yet. Lists of
-   earlier days are never sent; their stocks stay new and are not evaluated.
+   earlier days are never sent; their stocks stay new and are not checked.
 
 Every sent message is recorded in hype_warning_message, so a second run on the
 same day sends nothing twice. The run is logged to collector_run (job
@@ -78,8 +77,7 @@ JOB = "hype_warning"
 # --------------------------------------------------------------------------
 
 TOP_N = 100
-NANO_LIMIT = 50_000_000            # bucket 'nano': market cap below $50M
-MICRO_LIMIT = 300_000_000          # bucket 'micro': $50M to below $300M
+MCAP_LIMIT = 50_000_000            # listed: market cap below $50M
 MIN_MCAP = 1_000_000               # below: a measurement error, as in the study
 SHARES_STALE_DAYS = 400            # share counts older than this are not used
 CLOSE_STALE_TRADING_DAYS = 5       # the newest close must be at most this old
@@ -113,25 +111,37 @@ ETF_TICKERS = frozenset({'SPY', 'QQQ', 'VOO', 'VTI', 'VT', 'TQQQ', 'SQQQ'})
 # Massive ticker types that are funds or notes, not company shares.
 FUND_TYPES = frozenset({'ETF', 'ETN', 'ETV', 'ETS', 'FUND'})
 
-BUCKETS = (
-    ("nano", "Market cap below $50M", 22),
-    ("micro", "Market cap $50M to $300M", 10),
-)
+# The look back the daily message quotes (stocks below MCAP_LIMIT that newly
+# entered the top 100, Dec 2025 to Nov 2026, against the S&P 500).
+LOOK_BACK = ("Of 94 stocks below $50M market cap that newly entered the Reddit top 100 "
+             "from Dec 2025 to Nov 2026, 81 % did worse than the S&P 500 over the next "
+             "20 trading days (median: 30 points worse). A look back, not a forecast for "
+             "a single stock.")
 
 # --------------------------------------------------------------------------
 # Timing
 # --------------------------------------------------------------------------
 
-BENCHMARK = "IWM"
+BENCHMARK = "SPY"                  # the S&P 500, as in the look back
 HOLD_TRADING_DAYS = 20
 # Exit or benchmark price still missing this many trading days after the exit
-# day: the warning is evaluated without a result.
+# day: the warning is checked with what is there (last close, or no result).
 PRICE_GRACE_TRADING_DAYS = 5
-# Moves from one close to the next beyond these (split-corrected) are data
-# errors, as in the study.
-GLITCH_UP, GLITCH_DOWN = 3.0, -0.75
-# IBKR charges borrow fees on an actual/360 basis.
-FEE_DAY_BASIS = 360
+# A move from one available close to the next (split-corrected) of at least
+# this factor up or down is examined. It counts as a real move unless it looks
+# like a split missing in corporate_action: a ratio within SPLIT_TOLERANCE of a
+# usual split factor and no jump in dollar volume (at most VOLUME_JUMP times the
+# median of the up to VOLUME_DAYS closes before it; unknown volume counts as no
+# jump). A real squeeze multiplies the dollar volume; a missing split leaves it
+# about the same (price x factor, shares / factor).
+JUMP_FACTOR = 1.8
+USUAL_SPLITS = (2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 35, 40, 50, 60, 75, 80, 100,
+                150, 200, 250, 300, 400, 500, 1000)
+SPLIT_TOLERANCE = 0.1
+VOLUME_JUMP = 3.0
+VOLUME_DAYS = 10
+# Closes before the warning day read for the volume comparison.
+VOLUME_LOOKBACK_TRADING_DAYS = 15
 
 # Berlin start times of the collection (with its fallback) and of the borrow
 # snapshot. Before the first one today's collection is not expected yet: a run
@@ -173,44 +183,39 @@ SPLITS_SQL = """SELECT Ticker, effective_date, split_from, split_to FROM corpora
     WHERE kind = 'split' AND Ticker IN ({})"""
 BORROW_SQL = """SELECT Ticker, in_file, available, available_capped, fee_pct FROM borrow_snapshot
     WHERE Ticker IN ({}) AND Date = %s AND slot = '1605'"""
-BORROW_FEES_SQL = """SELECT Ticker, Date, fee_pct FROM borrow_snapshot
-    WHERE slot = '1605' AND in_file = 1 AND fee_pct IS NOT NULL AND Ticker IN ({})
-    AND Date >= %s AND Date <= %s"""
+PRICES_SQL = """SELECT Ticker, Date, source, close_, volume FROM price_daily
+    WHERE Ticker IN ({}) AND Date >= %s AND Date <= %s AND close_ IS NOT NULL"""
 # Only a list whose message was sent is a warning (also in the two queries of
 # open evaluations below).
 RECENT_WARNED_SQL = """SELECT DISTINCT w.Ticker FROM hype_warning w
     JOIN hype_warning_message m ON m.kind = 'daily' AND m.ref_date = w.Date
     WHERE w.Date >= %s AND w.Date < %s"""
-WARNINGS_SQL = """SELECT Date, Ticker, Name, bucket, market_cap, is_new, borrow_known,
+WARNINGS_SQL = """SELECT Date, Ticker, Name, market_cap, is_new, borrow_known,
     borrow_in_file, borrow_available, borrow_available_capped, borrow_fee_pct
-    FROM hype_warning WHERE Date = %s ORDER BY bucket, market_cap"""
-OPEN_WARNINGS_SQL = """SELECT w.Date, w.Ticker, w.borrow_in_file, w.borrow_available,
-    w.borrow_fee_pct FROM hype_warning w
+    FROM hype_warning WHERE Date = %s ORDER BY market_cap, Ticker"""
+OPEN_WARNINGS_SQL = """SELECT w.Date, w.Ticker FROM hype_warning w
     JOIN hype_warning_message m ON m.kind = 'daily' AND m.ref_date = w.Date
     LEFT JOIN hype_warning_eval e ON e.Date = w.Date AND e.Ticker = w.Ticker
     WHERE w.is_new = 1 AND e.Ticker IS NULL AND w.Date < %s ORDER BY w.Date, w.Ticker"""
-# The tickers whose evaluation is still open on a US trading day: market_data.py
-# stores their prices although they were not collected that day.
+# The tickers whose check is still open on a day: market_data.py stores their
+# prices and borrow.py their IBKR rows although they were not collected that day.
 OPEN_WARNING_TICKERS_SQL = """SELECT DISTINCT w.Ticker FROM hype_warning w
     JOIN hype_warning_message m ON m.kind = 'daily' AND m.ref_date = w.Date
     LEFT JOIN hype_warning_eval e ON e.Date = w.Date AND e.Ticker = w.Ticker
     WHERE w.is_new = 1 AND e.Ticker IS NULL AND w.Date <= %s AND w.Date >= %s"""
-EVALS_SQL = """SELECT e.Date, e.Ticker, e.exit_date, e.outcome, e.excess_pct, e.borrowable,
-    e.short_ret_pct, e.evaluated_utc, w.borrow_known, w.borrow_in_file, w.borrow_available
-    FROM hype_warning_eval e JOIN hype_warning w ON w.Date = e.Date AND w.Ticker = e.Ticker
-    ORDER BY e.exit_date, e.Ticker"""
+EVALS_SQL = """SELECT Date, Ticker, exit_date, outcome, excess_pct, last_close_date, remark,
+    evaluated_utc FROM hype_warning_eval ORDER BY exit_date, Ticker"""
 MESSAGES_SQL = "SELECT ref_date, sent_utc FROM hype_warning_message WHERE kind = %s"
 
 WARNING_INSERT_SQL = """INSERT INTO hype_warning
-    (Date, Ticker, Name, `Rank`, Mentions, bucket, market_cap, shares, shares_source,
+    (Date, Ticker, Name, `Rank`, Mentions, market_cap, shares, shares_source,
      shares_asof, close_price, close_date, is_new, borrow_known, borrow_in_file,
      borrow_available, borrow_available_capped, borrow_fee_pct, created_utc)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 EVAL_INSERT_SQL = """INSERT INTO hype_warning_eval
     (Date, Ticker, exit_date, outcome, entry_close, exit_close, split_factor,
-     last_close_date, ret_pct, iwm_ret_pct, excess_pct, borrowable, borrow_fee_avg_pct,
-     borrow_days, borrow_cost_pct, short_ret_pct, remark, evaluated_utc)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+     last_close_date, ret_pct, spy_ret_pct, excess_pct, remark, evaluated_utc)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 MESSAGE_INSERT_SQL = """INSERT INTO hype_warning_message (kind, ref_date, sent_utc, text)
     VALUES (%s, %s, %s, %s)"""
 
@@ -346,10 +351,9 @@ def pick_shares(massive, edgar, splits, close_date):
     return chosen, basis(chosen)
 
 
-def bucket_of(mcap):
-    if mcap < MIN_MCAP or mcap >= MICRO_LIMIT:
-        return None
-    return "nano" if mcap < NANO_LIMIT else "micro"
+def is_listed(mcap):
+    """Below the limit, and not so small that it is a measurement error."""
+    return MIN_MCAP <= mcap < MCAP_LIMIT
 
 
 def warning_rows(today, top, inputs, recent, created_utc):
@@ -382,13 +386,12 @@ def warning_rows(today, top, inputs, recent, created_utc):
         record, shares = picked
         close_date, close_price = close
         mcap = shares * float(close_price)
-        bucket = bucket_of(mcap)
-        if not bucket:
+        if not is_listed(mcap):
             continue
         borrow = inputs["borrow"].get(key)
         borrow_values = ((1, borrow[1], borrow[2], borrow[3], borrow[4]) if borrow
                          else (0, None, None, None, None))
-        rows.append((today, ticker, clean_name(name)[:100] or None, rank, mentions, bucket,
+        rows.append((today, ticker, clean_name(name)[:100] or None, rank, mentions,
                      Decimal(str(round(mcap, 2))), int(round(shares)), record["source"],
                      record["asof"], close_price, close_date, int(key not in recent),
                      *borrow_values, created_utc))
@@ -438,23 +441,16 @@ def fee_text(w):
 def daily_message(day, warnings):
     """The HTML text of one day's list; warnings: dicts of hype_warning rows."""
     head = [f"\u26a0\ufe0f <b>Reddit hype warning {day.isoformat()}</b>",
-            "These stocks from the Reddit top 100 are statistically likely to "
-            "underperform over the next 20 trading days:"]
-    blocks = []
-    for bucket, title, behind in BUCKETS:
-        members = [w for w in warnings if w["bucket"] == bucket]
-        if not members:
-            continue
-        lines = [f"<b>{title}</b> (in the past about {behind} percentage points behind "
-                 "similar stocks without Reddit hype)"]
-        for w in members:
-            name = w["name"] or ""
-            if len(name) > NAME_SHOWN:
-                name = name[:NAME_SHOWN - 1] + "\u2026"
-            mark = "\U0001f195 " if w["is_new"] else ""
-            lines.append(f"{mark}<b>{html.escape(w['ticker'])}</b> {html.escape(name)} "
-                         f"({fmt_mcap(w['market_cap'])}) \u00b7 {borrow_note(w)}")
-        blocks.append(lines)
+            "These stocks from the Reddit top 100 with a market cap below $50M are "
+            "statistically likely to underperform over the next 20 trading days:"]
+    lines = []
+    for w in warnings:
+        name = w["name"] or ""
+        if len(name) > NAME_SHOWN:
+            name = name[:NAME_SHOWN - 1] + "\u2026"
+        mark = "\U0001f195 " if w["is_new"] else ""
+        lines.append(f"{mark}<b>{html.escape(w['ticker'])}</b> {html.escape(name)} "
+                     f"({fmt_mcap(w['market_cap'])}) \u00b7 {borrow_note(w)}")
     unknown = [html.escape(w["ticker"]) for w in warnings if shortable_state(w) is None]
     if len(unknown) == len(warnings):
         shortable = "Shortable at IBKR now: borrow data not available today"
@@ -464,58 +460,50 @@ def daily_message(day, warnings):
         shortable = "Shortable at IBKR now: " + (", ".join(names) or "none")
         if unknown:
             shortable += f" (no borrow data for {', '.join(unknown)})"
-    foot = [shortable,
+    foot = [shortable, html.escape(LOOK_BACK, quote=False),
             f"\U0001f195 = new (in no warning of the last {NEW_AFTER_TRADING_DAYS} trading "
             "days). Single stocks can still rise sharply. "
             "A warning before buying, not a recommendation to trade."]
-    return fit_message(head, blocks, foot)
+    return fit_message(head, lines, foot)
 
 
-def fit_message(head, blocks, foot):
-    """Join the parts; lines of the last blocks are cut to stay within
-    Telegram's limit (with a note how many were left out)."""
-    blocks = [list(b) for b in blocks]
+def fit_message(head, lines, foot):
+    """Join the parts; the last stock lines are cut to stay within Telegram's
+    limit (with a note how many were left out)."""
+    lines = list(lines)
     left_out = 0
     while True:
-        parts = ["\n".join(head)] + ["\n".join(b) for b in blocks if len(b) > 1]
         tail = list(foot)
         if left_out:
             tail.insert(0, f"\u2026 and {left_out} more (see hype_warning)")
-        text = "\n\n".join(parts + ["\n".join(tail)])
-        if len(text) <= MESSAGE_LIMIT:
-            return text
-        longest = max(blocks, key=len)
-        if len(longest) <= 1:
+        text = "\n\n".join(["\n".join(head), "\n".join(lines), "\n".join(tail)])
+        if len(text) <= MESSAGE_LIMIT or len(lines) <= 1:
             return text[:MESSAGE_LIMIT]
-        longest.pop()
+        lines.pop()
         left_out += 1
 
 
-def summarize(evals):
-    """Counts and statistics of evaluation dicts (outcome, excess_pct,
-    borrowable, short_ret_pct and the borrow values of the warning)."""
-    done = [e for e in evals if e["outcome"] == "ok"]
-    excess = [float(e["excess_pct"]) for e in done]
-    shorts = [float(e["short_ret_pct"]) for e in done
-              if e["borrowable"] and e["short_ret_pct"] is not None]
-    skipped = {}
-    for e in evals:
-        if e["outcome"] != "ok":
-            skipped[e["outcome"]] = skipped.get(e["outcome"], 0) + 1
-    return {"n": len(done), "behind": sum(1 for x in excess if x < 0),
-            "median": statistics.median(excess) if excess else None,
-            "mean": statistics.fmean(excess) if excess else None,
-            "borrowable": sum(1 for e in evals if e["borrowable"]),
-            "borrow_unknown": sum(1 for e in evals if shortable_state(e) is None),
-            "shorts": shorts, "skipped": skipped}
-
-
-OUTCOME_TEXT = {
-    "delisted": "no prices any more (delisted or halted)",
-    "no_price": "a price missing",
-    "no_benchmark": "IWM price missing",
-    "price_jump": "an unexplained price jump (data error?)",
+COUNTED = ("ok", "last_close")
+NOT_COUNTED_TEXT = {
+    "missing_split": "looks like a split missing in the data",
+    "no_price": "no close after the warning day",
+    "no_benchmark": "no S&P 500 (SPY) close",
 }
+
+
+def summarize(evals):
+    """Counts and statistics of evaluation dicts (outcome, excess_pct)."""
+    counted = [e for e in evals if e["outcome"] in COUNTED]
+    excess = [float(e["excess_pct"]) for e in counted]
+    return {"n": len(counted), "behind": sum(1 for x in excess if x < 0),
+            "median": statistics.median(excess) if excess else None,
+            "mean": statistics.fmean(excess) if excess else None}
+
+
+def named(evals, outcomes, text):
+    """'TICKER (reason), ...' of the evaluations with one of the outcomes."""
+    return ", ".join(f"{html.escape(e['ticker'])} ({html.escape(text(e), quote=False)})"
+                     for e in evals if e["outcome"] in outcomes)
 
 
 def monthly_message(month_first, evals, all_evals, waiting):
@@ -525,47 +513,37 @@ def monthly_message(month_first, evals, all_evals, waiting):
     before it; all_evals: every evaluation so far; waiting: warnings of that
     month still without prices.
     """
-    s = summarize(evals)
     if not evals:
         return None
+    s = summarize(evals)
     lines = [f"\U0001f4ca <b>Reddit hype warning: check of {month_first:%B %Y}</b>",
              f"Warnings finished (20 trading days after the warning): {len(evals)}, "
-             f"with a result: {s['n']}"]
+             f"counted: {s['n']}"]
     if s["n"]:
-        lines.append(f"Trailed IWM: {s['behind']} of {s['n']} "
+        lines.append(f"Did worse than the S&amp;P 500: {s['behind']} of {s['n']} "
                      f"({fmt_pct(100 * s['behind'] / s['n'], 0)} %)")
-        lines.append(f"Difference to IWM: median {fmt_pct(s['median'], 1, True)} pp, "
-                     f"mean {fmt_pct(s['mean'], 1, True)} pp")
-    if s["skipped"]:
-        lines.append("Not counted: " + ", ".join(
-            f"{n} with {OUTCOME_TEXT.get(k, k)}" for k, n in sorted(s["skipped"].items())))
+        lines.append(f"Difference to the S&amp;P 500: median {fmt_pct(s['median'], 1, True)} "
+                     f"points, mean {fmt_pct(s['mean'], 1, True)} points")
+    last = named(evals, ("last_close",), lambda e: f"last close {e['last_close_date']}")
+    if last:
+        lines.append(f"Counted with their last close (stopped trading or delisted): {last}")
+    skipped = named(evals, tuple(NOT_COUNTED_TEXT),
+                    lambda e: NOT_COUNTED_TEXT.get(e["outcome"], e["outcome"]))
+    if skipped:
+        lines.append(f"Not counted: {skipped}")
     earlier = sum(1 for e in evals if e["exit_date"] < month_first)
     if earlier:
         lines.append(f"Included from earlier months (not reported before): {earlier}")
     if waiting:
         lines.append(f"Still waiting for prices: {waiting}")
-    if s["borrowable"]:
-        borrowable = f"{s['borrowable']}, short result for {len(s['shorts'])}"
-    else:
-        borrowable = "unknown" if s["borrow_unknown"] == len(evals) else "none"
-    if s["borrow_unknown"]:
-        borrowable += f", no borrow data for {s['borrow_unknown']}"
-    lines.append(f"Borrowable at the warning: {borrowable}")
-    if s["shorts"]:
-        wins = sum(1 for x in s["shorts"] if x > 0)
-        lines.append("Hypothetical short after borrow fee: "
-                     f"median {fmt_pct(statistics.median(s['shorts']), 1, True)} %, "
-                     f"mean {fmt_pct(statistics.fmean(s['shorts']), 1, True)} %, "
-                     f"{wins} of {len(s['shorts'])} with a gain")
     if s["n"] < MIN_SAMPLE:
-        lines.append(f"Too few results to conclude anything (fewer than {MIN_SAMPLE}).")
+        lines.append(f"Too few to conclude anything (fewer than {MIN_SAMPLE} counted).")
     total = summarize(all_evals)
     if total["n"]:
-        lines.append(f"Since the start: {len(all_evals)} finished, {total['n']} with a result; "
-                     f"of these {fmt_pct(100 * total['behind'] / total['n'], 0)} % trailed IWM, "
-                     f"median {fmt_pct(total['median'], 1, True)} pp")
-    lines.append("The study compared with a matched control group, these figures with "
-                 "IWM, so they are not the same measure.")
+        lines.append(f"Since the start: {len(all_evals)} finished, {total['n']} counted; "
+                     f"{fmt_pct(100 * total['behind'] / total['n'], 0)} % did worse than "
+                     f"the S&amp;P 500, median {fmt_pct(total['median'], 1, True)} points")
+    lines.append("Price returns without dividends, against SPY over the same days.")
     return "\n".join(lines)
 
 
@@ -573,70 +551,87 @@ def monthly_message(month_first, evals, all_evals, waiting):
 # Evaluation (pure functions)
 # --------------------------------------------------------------------------
 
-def evaluate(warning, today, closes, iwm, splits, fees, evaluated_utc):
+def usual_split(ratio):
+    """True when ratio (or its inverse) is within SPLIT_TOLERANCE of a usual split."""
+    size = ratio if ratio >= 1 else 1 / ratio
+    return any(abs(math.log(size / f)) < math.log(1 + SPLIT_TOLERANCE) for f in USUAL_SPLITS)
+
+
+def dollar_volume(prices, day):
+    close, volume = prices.get(day, (None, None))
+    if close is None or volume is None:
+        return None
+    return float(close) * float(volume)
+
+
+def missing_split(prices, splits, days):
+    """(prev, cur, ratio) of the first jump in days (the dates with a close,
+    ascending) that looks like a split missing in corporate_action, or None.
+    prices: {date: (close, volume)}, also of the days before the warning."""
+    for i in range(1, len(days)):
+        prev, cur = days[i - 1], days[i]
+        ratio = (float(prices[cur][0]) * split_factor(splits, prev, cur)
+                 / float(prices[prev][0]))
+        if 1 / JUMP_FACTOR < ratio < JUMP_FACTOR or not usual_split(ratio):
+            continue
+        before = [v for v in (dollar_volume(prices, d) for d in sorted(prices) if d < cur)
+                  if v is not None][-VOLUME_DAYS:]
+        now = dollar_volume(prices, cur)
+        if before and now is not None and now > VOLUME_JUMP * statistics.median(before):
+            continue                    # volume jumped: a real move
+        return prev, cur, ratio
+    return None
+
+
+def evaluate(warning, today, prices, spy, splits, evaluated_utc):
     """The hype_warning_eval row of one new warning, or None while it is not due.
 
-    warning: dict with date, ticker, borrow_in_file, borrow_available,
-    borrow_fee_pct; closes / iwm: {date: close} of the ticker and the
-    benchmark; splits: [(date, ratio)]; fees: {date: fee_pct} of the 16:05
-    borrow snapshots.
+    warning: dict with date and ticker; prices: {date: (close, volume)} of the
+    ticker (also of days before the warning); spy: {date: close} of the
+    benchmark; splits: [(date, ratio)].
     """
     entry_day = warning["date"]
     exit_day = add_trading_days(entry_day, HOLD_TRADING_DAYS)
     if today <= exit_day:
         return None
     overdue = today > add_trading_days(exit_day, PRICE_GRACE_TRADING_DAYS)
-    entry, exit_ = closes.get(entry_day), closes.get(exit_day)
-    seen = [d for d in trading_days(entry_day, exit_day) if d in closes]
-    last_close_day = max(seen) if seen else None
-    borrowable = int(bool(warning["borrow_in_file"]) and (warning["borrow_available"] or 0) > 0)
+    entry = prices.get(entry_day, (None, None))[0]
+    held = [d for d in trading_days(entry_day, exit_day) if d in prices]
+    last_close_day = max(held) if held else None
 
     def row(outcome, remark, **values):
         return (entry_day, warning["ticker"], exit_day, outcome,
                 values.get("entry"), values.get("exit"),
                 Decimal(str(round(values.get("factor", 1.0), 8))), last_close_day,
-                values.get("ret"), values.get("iwm_ret"), values.get("excess"), borrowable,
-                values.get("fee"), values.get("days"), values.get("cost"),
-                values.get("short"), remark, evaluated_utc)
+                values.get("ret"), values.get("spy_ret"), values.get("excess"),
+                remark, evaluated_utc)
 
-    if iwm.get(entry_day) is None or iwm.get(exit_day) is None:
+    if exit_day not in prices and not overdue:
+        return None
+    if spy.get(entry_day) is None or spy.get(exit_day) is None:
         if not overdue:
             return None
-        return row("no_benchmark", "no IWM close on the entry or exit day",
-                   entry=entry, exit=exit_)
+        return row("no_benchmark", "no SPY close on the entry or exit day", entry=entry)
     if entry is None:
         if not overdue:
             return None
-        return row("no_price", f"no close on the warning day {entry_day}", exit=exit_)
-    if exit_ is None:
-        if not overdue:
-            return None
-        later = [d for d in closes if d > exit_day]
-        if last_close_day and last_close_day < exit_day and not later:
-            return row("delisted", f"last close {last_close_day}, none after it", entry=entry)
-        return row("no_price", f"no close on the exit day {exit_day}", entry=entry)
-
-    # Unexplained jumps between consecutive closes (split-corrected): a data error.
-    for prev, cur in zip(seen, seen[1:]):
-        move = float(closes[cur]) * split_factor(splits, prev, cur) / float(closes[prev]) - 1
-        if move > GLITCH_UP or move < GLITCH_DOWN:
-            return row("price_jump", f"{prev}..{cur}: {move:+.0%} without a known split",
-                       entry=entry, exit=exit_)
-    factor = split_factor(splits, entry_day, exit_day)
+        return row("no_price", f"no close on the warning day {entry_day}")
+    if last_close_day == entry_day:
+        return row("no_price", "no close after the warning day", entry=entry)
+    jump = missing_split(prices, splits, held)
+    if jump:
+        prev, cur, ratio = jump
+        return row("missing_split", f"{prev}..{cur}: x{ratio:.3g} without a known split "
+                   "and without a volume jump", entry=entry)
+    exit_ = prices[last_close_day][0]
+    factor = split_factor(splits, entry_day, last_close_day)
     ret = float(exit_) * factor / float(entry) - 1
-    iwm_ret = float(iwm[exit_day]) / float(iwm[entry_day]) - 1
+    spy_ret = float(spy[exit_day]) / float(spy[entry_day]) - 1
     values = {"entry": entry, "exit": exit_, "factor": factor,
-              "ret": pct(ret), "iwm_ret": pct(iwm_ret), "excess": pct(ret - iwm_ret)}
-    if borrowable:
-        period = [float(v) for d, v in fees.items() if entry_day <= d <= exit_day]
-        fee = (statistics.fmean(period) if period
-               else float(warning["borrow_fee_pct"]) if warning["borrow_fee_pct"] is not None
-               else None)
-        if fee is not None:
-            days = (exit_day - entry_day).days
-            cost = fee * days / FEE_DAY_BASIS
-            values.update(fee=Decimal(str(round(fee, 4))), days=days, cost=pct(cost / 100),
-                          short=pct(-ret - cost / 100))
+              "ret": pct(ret), "spy_ret": pct(spy_ret), "excess": pct(ret - spy_ret)}
+    if last_close_day < exit_day:
+        return row("last_close", f"no close on the exit day; last close {last_close_day} "
+                   "used (stopped trading or delisted)", **values)
     return row("ok", None, **values)
 
 
@@ -696,6 +691,19 @@ def closes_by_ticker(rows):
     return out
 
 
+def prices_by_ticker(rows):
+    """{ticker_key: {date: (close, volume)}}; of several sources on a day the
+    live 'massive' row wins."""
+    out, rank = {}, {}
+    for ticker, day, source, close, volume in rows:
+        key = ticker_key(ticker)
+        order = 0 if source == "massive" else 1
+        if rank.get((key, day), 9) > order:
+            rank[(key, day)] = order
+            out.setdefault(key, {})[day] = (close, volume)
+    return out
+
+
 def splits_by_ticker(rows):
     """{ticker_key: [(date, ratio)]}; a split stored by several sources counts once."""
     out = {}
@@ -733,7 +741,7 @@ def load_list_inputs(cursor, today):
 
 
 def warning_dicts(rows):
-    keys = ("date", "ticker", "name", "bucket", "market_cap", "is_new", "borrow_known",
+    keys = ("date", "ticker", "name", "market_cap", "is_new", "borrow_known",
             "borrow_in_file", "borrow_available", "borrow_available_capped", "borrow_fee_pct")
     return [dict(zip(keys, r)) for r in rows]
 
@@ -752,8 +760,8 @@ def insert_rows(cursor, sql, rows):
 
 
 def open_warning_tickers(cursor, day):
-    """Tickers with an evaluation still open on the US trading day `day`, for
-    market_data.py; empty while hype_warning does not exist yet."""
+    """Tickers whose check is still open on `day`, for market_data.py and
+    borrow.py; empty while the hype warning tables do not exist yet."""
     try:
         rows = fetch(cursor, OPEN_WARNING_TICKERS_SQL, (day, day - timedelta(days=60)))
     except mysql.connector.Error as exc:
@@ -776,22 +784,17 @@ def evaluate_due(today, sleep, notes):
         if not open_rows:
             return 0
         tickers = sorted({r[1] for r in open_rows})
-        first = min(r[0] for r in open_rows)
-        last = today
-        closes = closes_by_ticker(fetch_in(cursor, CLOSES_SQL, tickers + [BENCHMARK],
-                                           (first, last)))
+        first = subtract_trading_days(min(r[0] for r in open_rows),
+                                      VOLUME_LOOKBACK_TRADING_DAYS)
+        prices = prices_by_ticker(fetch_in(cursor, PRICES_SQL, tickers + [BENCHMARK],
+                                           (first, today)))
         splits = splits_by_ticker(fetch_in(cursor, SPLITS_SQL, tickers))
-        fees = {}
-        for ticker, day, fee in fetch_in(cursor, BORROW_FEES_SQL, tickers, (first, last)):
-            fees.setdefault(ticker_key(ticker), {})[day] = fee
-        iwm = closes.get(ticker_key(BENCHMARK), {})
+        spy = {d: c for d, (c, _) in prices.get(ticker_key(BENCHMARK), {}).items()}
         rows = []
-        for entry_day, ticker, in_file, available, fee in open_rows:
+        for entry_day, ticker in open_rows:
             key = ticker_key(ticker)
-            row = evaluate({"date": entry_day, "ticker": ticker, "borrow_in_file": in_file,
-                            "borrow_available": available, "borrow_fee_pct": fee},
-                           today, closes.get(key, {}), iwm, splits.get(key, []),
-                           fees.get(key, {}), now)
+            row = evaluate({"date": entry_day, "ticker": ticker}, today, prices.get(key, {}),
+                           spy, splits.get(key, []), now)
             if row:
                 rows.append(row)
         if rows and insert_rows(cursor, EVAL_INSERT_SQL, rows) is None:
@@ -905,8 +908,7 @@ def send_monthly(today, sleep, notes, problems):
     def load(cursor):
         messages = fetch(cursor, MESSAGES_SQL, ("monthly",))
         evals = [dict(zip(("date", "ticker", "exit_date", "outcome", "excess_pct",
-                           "borrowable", "short_ret_pct", "evaluated_utc", "borrow_known",
-                           "borrow_in_file", "borrow_available"), r))
+                           "last_close_date", "remark", "evaluated_utc"), r))
                  for r in fetch(cursor, EVALS_SQL)]
         open_rows = fetch(cursor, OPEN_WARNINGS_SQL, (today,))
         return messages, evals, open_rows
