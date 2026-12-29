@@ -414,14 +414,11 @@ def is_transient_sec_error(exc):
     return is_transient_massive_error(exc)
 
 
-def is_missing_sec_file(resp):
-    """True if SEC answered that the file does not exist: a 404, or the 403
-    with an S3 AccessDenied XML body that www.sec.gov sends for a missing
-    archive file (holiday, not published yet, quarter directory not created
-    yet). A 403 with an HTML page is SEC refusing the client (request rate,
-    undeclared user agent) and stays an error."""
-    if resp.status_code == 404:
-        return True
+def is_s3_access_denied(resp):
+    """True for the 403 with an S3 AccessDenied XML body that www.sec.gov
+    sends for a missing archive file (holiday, not published yet, quarter
+    directory not created yet). A 403 with an HTML page is SEC refusing the
+    client (request rate, undeclared user agent) and stays an error."""
     if resp.status_code != 403:
         return False
     content_type = resp.headers.get("content-type", "")
@@ -435,19 +432,21 @@ class SecClient:
         self.headers = {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate"}
         self.requests = 0
 
-    def _get_once(self, url, allow_404):
+    def _get_once(self, url, allow_404, allow_s3_403):
         self.sleep(SEC_MIN_INTERVAL)
         self.requests += 1
         resp = self.session.get(url, headers=self.headers, timeout=HTTP_TIMEOUT)
-        if allow_404 and is_missing_sec_file(resp):
+        if allow_404 and resp.status_code == 404:
+            return None
+        if allow_s3_403 and is_s3_access_denied(resp):
             return None
         resp.raise_for_status()
         return resp
 
-    def get(self, url, allow_404=False, label="SEC"):
-        """The response; with allow_404, None if the file does not exist
-        (see is_missing_sec_file)."""
-        return retry(lambda: self._get_once(url, allow_404), SEC_RETRY_DELAYS,
+    def get(self, url, allow_404=False, allow_s3_403=False, label="SEC"):
+        """The response; None for a 404 with allow_404 and for a missing
+        archive file with allow_s3_403 (see is_s3_access_denied)."""
+        return retry(lambda: self._get_once(url, allow_404, allow_s3_403), SEC_RETRY_DELAYS,
                      is_transient_sec_error, label, self.sleep)
 
     def ticker_ciks(self):
@@ -460,7 +459,8 @@ class SecClient:
         day has no index (weekend, holiday, or not published yet)."""
         url = SEC_DAILY_INDEX_URL.format(year=day.year, quarter=(day.month - 1) // 3 + 1,
                                          ymd=day.strftime("%Y%m%d"))
-        resp = self.get(url, allow_404=True, label=f"EDGAR daily index {day}")
+        resp = self.get(url, allow_404=True, allow_s3_403=True,
+                        label=f"EDGAR daily index {day}")
         if resp is None:
             return None
         return parse_master_index(resp.content.decode("latin-1"))

@@ -673,6 +673,14 @@ class MarketDataMainTest(unittest.TestCase):
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
         self.assertIn("EDGAR 2026-12-18 incomplete", text)
 
+    def test_edgar_partial_when_companyfacts_answer_the_s3_403(self):
+        self.http.route("companyfacts/CIK0001326380", lambda u, p: sec_missing())
+        self.assertEqual(self.run_main(), 0)
+        run = [r for r in self.runs("edgar") if r["collection_date"] == date(2026, 12, 17)][0]
+        self.assertEqual(run["status"], "partial")
+        self.assertIn("1326380", run["remark"])
+        (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
+        self.assertIn("EDGAR 2026-12-18 incomplete", text)
 
     def test_edgar_failure_is_logged_with_the_index_day(self):
         real = market_data.write_rows
