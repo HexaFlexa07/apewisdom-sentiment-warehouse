@@ -132,10 +132,11 @@ class FakeCursor:
 
 
 class FakeResponse:
-    def __init__(self, status=200, payload=None, content=b""):
+    def __init__(self, status=200, payload=None, content=b"", headers=None):
         self.status_code = status
         self.payload = payload
         self.content = content
+        self.headers = headers or {}
 
     def json(self):
         if self.payload is None:
@@ -145,6 +146,19 @@ class FakeResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"{self.status_code} Error", response=self)
+
+
+# What www.sec.gov answers for an archive file that does not exist.
+def sec_missing():
+    return FakeResponse(403, content=b'<?xml version="1.0" encoding="UTF-8"?>\n<Error>'
+                        b'<Code>AccessDenied</Code><Message>Access Denied</Message></Error>',
+                        headers={"content-type": "application/xml"})
+
+
+# What www.sec.gov answers when it refuses the client.
+def sec_refused():
+    return FakeResponse(403, content=b"<html><body>Your Request Originates from an Undeclared "
+                        b"Automated Tool</body></html>", headers={"content-type": "text/html"})
 
 
 class FakeHttp:
@@ -461,6 +475,7 @@ class MarketDataMainTest(unittest.TestCase):
         self.http.route("companyfacts/CIK0001326380", lambda u, p: FakeResponse(200, companyfacts(
             ("2026-12-05", 447_000_000, "0001326380-26-000099", "2026-12-17", "10-Q"))))
         self.indexed = {date(2026, 12, 17)}
+        self.index_missing = lambda: FakeResponse(404)
         self.sleeps = []
         patches = [
             mock.patch.object(collector_common.mysql.connector, "connect", side_effect=self.db.connect),
@@ -479,7 +494,7 @@ class MarketDataMainTest(unittest.TestCase):
         day = datetime.strptime(url.rsplit(".", 2)[-2], "%Y%m%d").date()
         if day in self.indexed:
             return FakeResponse(200, content=INDEX.encode())
-        return FakeResponse(404)
+        return self.index_missing()
 
     def run_main(self, *argv):
         with contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
@@ -607,6 +622,48 @@ class MarketDataMainTest(unittest.TestCase):
         index_calls = [c[0] for c in self.http.calls if "daily-index" in c[0]]
         self.assertEqual(sum("20261217" in u for u in index_calls), 1)
 
+    def test_edgar_takes_sec_403_for_a_missing_index_as_no_index(self):
+        self.index_missing = sec_missing
+        self.assertEqual(self.run_main(), 0)
+        statuses = {r["collection_date"]: r["status"] for r in self.runs("edgar")}
+        # beyond the grace skipped, within it tried again next run, the good day stored
+        self.assertEqual(statuses, {date(2026, 12, 11): "skipped", date(2026, 12, 14): "skipped",
+                                    date(2026, 12, 17): "ok"})
+        self.post.assert_not_called()
+        self.indexed.add(date(2026, 12, 16))
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.runs("edgar")[-1]["collection_date"], date(2026, 12, 16))
+        self.assertEqual(self.runs("edgar")[-1]["status"], "ok")
+
+    def test_edgar_html_403_stays_a_failure(self):
+        self.index_missing = sec_refused
+        self.assertEqual(self.run_main(), 1)
+        statuses = {r["collection_date"]: r["status"] for r in self.runs("edgar")}
+        self.assertEqual(statuses[date(2026, 12, 16)], "failed")
+        self.assertIn("403", [r for r in self.runs("edgar")
+                              if r["collection_date"] == date(2026, 12, 16)][0]["remark"])
+        # the day with an index is still handled
+        self.assertEqual(statuses[date(2026, 12, 17)], "ok")
+        (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
+        self.assertIn("EDGAR 2026-12-18 failed", text)
+
+    def test_edgar_over_the_turn_of_the_year(self):
+        # 2027/QTR1 does not exist yet and 2027-01-01 is a holiday: every
+        # 2027 index is answered with the S3 403.
+        ref = date(2027, 1, 5)
+        self.db.collected[ref] = ["GME"]
+        self.indexed = {date(2026, 12, 29), date(2026, 12, 30), date(2026, 12, 31)}
+        self.index_missing = sec_missing
+        with mock.patch.object(market_data, "us_market_day", lambda: ref):
+            self.assertEqual(self.run_main(), 0)
+        statuses = {r["collection_date"]: r["status"] for r in self.runs("edgar")}
+        self.assertEqual(statuses, {date(2026, 12, 29): "ok", date(2026, 12, 30): "ok",
+                                    date(2026, 12, 31): "ok", date(2027, 1, 1): "skipped"})
+        index_calls = [c[0] for c in self.http.calls if "daily-index" in c[0]]
+        self.assertIn("/2026/QTR4/master.20261231.idx", "".join(index_calls))
+        self.assertIn("/2027/QTR1/master.20270104.idx", "".join(index_calls))
+        self.post.assert_not_called()
+
     def test_edgar_partial_when_companyfacts_fail(self):
         self.http.route("companyfacts/CIK0001326380", lambda u, p: FakeResponse(500))
         self.assertEqual(self.run_main(), 0)
@@ -616,6 +673,14 @@ class MarketDataMainTest(unittest.TestCase):
         (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
         self.assertIn("EDGAR 2026-12-18 incomplete", text)
 
+    def test_edgar_partial_when_companyfacts_answer_the_s3_403(self):
+        self.http.route("companyfacts/CIK0001326380", lambda u, p: sec_missing())
+        self.assertEqual(self.run_main(), 0)
+        run = [r for r in self.runs("edgar") if r["collection_date"] == date(2026, 12, 17)][0]
+        self.assertEqual(run["status"], "partial")
+        self.assertIn("1326380", run["remark"])
+        (text,) = [c.kwargs["data"]["text"] for c in self.post.call_args_list]
+        self.assertIn("EDGAR 2026-12-18 incomplete", text)
 
     def test_edgar_failure_is_logged_with_the_index_day(self):
         real = market_data.write_rows
