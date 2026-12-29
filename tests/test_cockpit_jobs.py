@@ -39,6 +39,7 @@ class AllowlistTest(unittest.TestCase):
             {"apewisdom": ("collectors/ApeWisdom.py", (), "venv"),
              "borrow_1605": ("collectors/borrow.py", ("--slot", "1605"), "venv"),
              "borrow_2145": ("collectors/borrow.py", ("--slot", "2145"), "venv"),
+             "hype_warning": ("collectors/hype_warning.py", (), "venv"),
              "finra": ("collectors/finra.py", (), "venv"),
              "market_data": ("collectors/market_data.py", (), "venv"),
              "shares": ("collectors/shares.py", (), "venv"),

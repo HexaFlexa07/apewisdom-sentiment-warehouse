@@ -1,5 +1,5 @@
 """Helpers shared by the collectors (ApeWisdom.py, borrow.py, market_data.py, shares.py,
-finra.py and the backfills).
+finra.py, hype_warning.py and the backfills).
 
 Logging, retry with backoff, the database connection and the Telegram
 notification. Every collector run is also logged to the collector_run table

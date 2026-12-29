@@ -6,7 +6,7 @@ Run with: python3 -m unittest tests.test_cockpit_status
 """
 
 import unittest
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from cockpit import cockpit_status as status
 
@@ -88,6 +88,13 @@ class JobStateTest(unittest.TestCase):
         runs = [run("apewisdom", berlin(2026, 12, 23, 19, 30))]
         self.assertFalse(status.job_state(e, runs, berlin(2026, 12, 23, 20, 0))["missing"])
 
+    def test_hype_warning_after_both_collections(self):
+        e = EXPECT["hype_warning"]
+        self.assertEqual(e.times, (time(16, 15), time(18, 15)))
+        self.assertEqual(status.due_start(e, berlin(2026, 12, 23, 17, 20)),
+                         berlin(2026, 12, 23, 16, 15))
+        self.assertEqual(e.cockpit_job, "hype_warning")
+
     def test_the_four_pm_run_does_not_cover_the_six_pm_run(self):
         e = EXPECT["apewisdom"]
         runs = [run("apewisdom", berlin(2026, 12, 23, 16, 0))]
@@ -106,7 +113,7 @@ class JobStateTest(unittest.TestCase):
                                    running_buttons={"market_data"})
         by_job = {c["job"]: c for c in cards}
         self.assertEqual(set(by_job), {"finra", "prices", "shares", "apewisdom", "borrow_1605",
-                                       "borrow_2145", "edgar"})
+                                       "hype_warning", "borrow_2145", "edgar"})
         # EDGAR has no fixed rhythm: never missing
         self.assertFalse(by_job["edgar"]["missing"])
         self.assertTrue(by_job["prices"]["running"])

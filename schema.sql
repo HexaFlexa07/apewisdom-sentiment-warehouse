@@ -29,8 +29,9 @@ CREATE TABLE IF NOT EXISTS `apewisdom_daily` (
 -- UTC. Written with a single INSERT at the end of the run (no UPDATE needed).
 --   job:     'apewisdom' (ApeWisdom.py), 'borrow_1605' / 'borrow_2145' (borrow.py),
 --            'prices' / 'edgar' (market_data.py), 'shares' (shares.py),
---            'finra' (finra.py), 'backfill_prices' / 'backfill_mcap' /
---            'backfill_finra' (the one-time backfills)
+--            'finra' (finra.py), 'hype_warning' (hype_warning.py),
+--            'backfill_prices' / 'backfill_mcap' / 'backfill_finra' (the
+--            one-time backfills)
 --   collection_date: the collection day (Berlin), as in apewisdom_daily.Date;
 --            for 'prices', 'shares' and 'finra' the US trading/fetch day, for
 --            'edgar' the EDGAR index day, for the backfills the last day of
@@ -60,7 +61,8 @@ CREATE TABLE IF NOT EXISTS `collector_run` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- Interactive Brokers borrow snapshot (usa.txt) written by borrow.py: one row
--- per ticker collected that day in apewisdom_daily (plus SPY and IWM) and slot
+-- per ticker collected that day in apewisdom_daily (plus SPY and IWM and the
+-- tickers of hype warnings still being checked) and slot
 -- ('1605' / '2145', Berlin time). Rows are never updated.
 --   file_time_et:     the file's '#BOF|YYYY.MM.DD|HH:MM:SS' time (New York)
 --   in_file:          0 = not in the file, i.e. not borrowable or not listed at IBKR
@@ -92,7 +94,8 @@ CREATE TABLE IF NOT EXISTS `borrow_snapshot` (
 
 -- Unadjusted day prices from Massive Grouped Daily (adjusted=false), one row
 -- per US trading day and ticker collected that day in apewisdom_daily, plus
--- SPY and IWM. Written by market_data.py (source 'massive') and
+-- SPY and IWM and the tickers of hype warnings still being checked
+-- (hype_warning_eval). Written by market_data.py (source 'massive') and
 -- backfill_prices.py (source 'massive_backfill', reconstructed = 1). Ticker is
 -- in the ApeWisdom spelling (BRK.B).
 CREATE TABLE IF NOT EXISTS `price_daily` (
@@ -268,4 +271,97 @@ CREATE TABLE IF NOT EXISTS `finra_short_interest` (
   `fetched_utc` datetime NOT NULL,
   `reconstructed` tinyint(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (`settlement_date`,`Ticker`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- ---------------------------------------------------------------------------
+-- Reddit hype warning (collectors/hype_warning.py): the daily list of Reddit
+-- top-100 stocks below $50M market cap sent to Telegram, its check 20 trading
+-- days later and the messages sent. Rows are never updated.
+-- ---------------------------------------------------------------------------
+
+-- The daily list: one row per collection day (Berlin, as apewisdom_daily.Date,
+-- always a US trading day) and listed ticker. Only data stored before the run
+-- is used (point-in-time).
+--   market_cap:    shares x close_price, below $50M
+--   shares:        the newest known share count (shares_source 'massive' =
+--                  shares_snapshot, 'edgar' = edgar_shares, as of shares_asof),
+--                  corrected for the splits between shares_asof and close_date
+--   close_price / close_date: the newest unadjusted close before Date
+--   is_new:        1 = in no list sent on the 20 trading days before (a day
+--                  whose list was sent has a 'daily' hype_warning_message);
+--                  only these rows of sent lists are checked
+--   borrow_known:  1 = a 16:05 borrow_snapshot row of the ticker existed; then
+--                  borrow_in_file / borrow_available / borrow_available_capped /
+--                  borrow_fee_pct are copied from it (whether the stock was
+--                  borrowable at the warning, and at what fee)
+CREATE TABLE IF NOT EXISTS `hype_warning` (
+  `Date` date NOT NULL,
+  `Ticker` varchar(10) NOT NULL,
+  `Name` varchar(100) DEFAULT NULL,
+  `Rank` int DEFAULT NULL,
+  `Mentions` int DEFAULT NULL,
+  `market_cap` decimal(22,2) NOT NULL,
+  `shares` bigint NOT NULL,
+  `shares_source` enum('massive','edgar') NOT NULL,
+  `shares_asof` date NOT NULL,
+  `close_price` decimal(18,6) NOT NULL,
+  `close_date` date NOT NULL,
+  `is_new` tinyint(1) NOT NULL,
+  `borrow_known` tinyint(1) NOT NULL,
+  `borrow_in_file` tinyint(1) DEFAULT NULL,
+  `borrow_available` bigint DEFAULT NULL,
+  `borrow_available_capped` tinyint(1) DEFAULT NULL,
+  `borrow_fee_pct` decimal(10,4) DEFAULT NULL,
+  `created_utc` datetime NOT NULL,
+  PRIMARY KEY (`Date`,`Ticker`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- The check of a new warning (hype_warning.is_new = 1, list sent) after 20
+-- trading days: entry at the close of the warning day (Date), exit at the
+-- close of exit_date, price return without dividends, splits from
+-- corporate_action taken out (split_factor = new shares per old share in
+-- between), compared with SPY (the S&P 500) from Date to exit_date.
+--   outcome:        counted: ok, or last_close (no close on exit_date: its
+--                   last close before it, on last_close_date, is the exit;
+--                   remark says whether the stock stopped trading or was
+--                   delisted, i.e. has no close after exit_date, or traded
+--                   again later); not counted: missing_split (an upward jump
+--                   of x1.8 or more without a known split, on a dollar volume
+--                   of at most the price ratio times the median of the up to
+--                   10 closes before it, or unknown: a reverse split missing
+--                   in corporate_action; falls, and jumps on more dollar
+--                   volume, e.g. a squeeze, are real moves), no_price (no
+--                   close on the warning day, or none after it; remark says
+--                   which),
+--                   no_benchmark (SPY close missing)
+--   exit_close:     the close used as exit (on exit_date, or on last_close_date)
+--   ret_pct / spy_ret_pct / excess_pct: return of the stock (to exit_close)
+--                   and of SPY (to exit_date), and their difference, in %
+CREATE TABLE IF NOT EXISTS `hype_warning_eval` (
+  `Date` date NOT NULL,
+  `Ticker` varchar(10) NOT NULL,
+  `exit_date` date NOT NULL,
+  `outcome` enum('ok','last_close','missing_split','no_price','no_benchmark') NOT NULL,
+  `entry_close` decimal(18,6) DEFAULT NULL,
+  `exit_close` decimal(18,6) DEFAULT NULL,
+  `split_factor` decimal(20,8) NOT NULL DEFAULT 1,
+  `last_close_date` date DEFAULT NULL,
+  `ret_pct` decimal(14,4) DEFAULT NULL,
+  `spy_ret_pct` decimal(14,4) DEFAULT NULL,
+  `excess_pct` decimal(14,4) DEFAULT NULL,
+  `remark` varchar(200) DEFAULT NULL,
+  `evaluated_utc` datetime NOT NULL,
+  PRIMARY KEY (`Date`,`Ticker`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- Every hype warning message Telegram accepted: kind 'daily' (ref_date = the
+-- list's day, on which it was sent) or 'monthly' (ref_date = the first trading
+-- day of the month it was sent in), with its text. A message with a row here is
+-- never sent again.
+CREATE TABLE IF NOT EXISTS `hype_warning_message` (
+  `kind` enum('daily','monthly') NOT NULL,
+  `ref_date` date NOT NULL,
+  `sent_utc` datetime NOT NULL,
+  `text` text NOT NULL,
+  PRIMARY KEY (`kind`,`ref_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

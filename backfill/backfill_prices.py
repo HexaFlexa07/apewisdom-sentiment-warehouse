@@ -2,10 +2,11 @@
 
 For every weekday from --from (default 2025-11-11, the first collection day)
 to --to (default: the day before the newest US day available), Massive
-Grouped Daily (adjusted=false, include_otc=true) is fetched and filtered like
-the nightly job: the tickers stored in apewisdom_daily for that day plus SPY
-and IWM. Rows go into price_daily with source 'massive_backfill' and
-reconstructed = 1, next to (never instead of) live 'massive' rows. Splits and
+Grouped Daily (adjusted=false, include_otc=true) is fetched and filtered to
+the tickers stored in apewisdom_daily for that day plus SPY and IWM (without
+the tickers of open hype warnings, which only the nightly job adds). Rows go
+into price_daily with source 'massive_backfill' and reconstructed = 1, next to
+(never instead of) live 'massive' rows. Splits and
 dividends of the whole range for every ticker ever collected go into
 corporate_action, marked the same way; splits from SPLIT_LOOKBACK_DAYS before
 --from on, as backfill_mcap.py needs them for older share counts.
