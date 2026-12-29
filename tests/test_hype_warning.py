@@ -379,7 +379,7 @@ class MonthlyMessageTest(unittest.TestCase):
                       "NOEN (no close on the warning day)", text)
         self.assertIn("SPY from the warning day to the exit day, "
                       "a stock counted with its last close only to that close.", text)
-        self.assertIn("Still waiting for prices: 1", text)
+        self.assertIn("Still waiting for late prices or splits: 1", text)
         self.assertIn("Too few to conclude anything (fewer than 20 counted).", text)
         self.assertNotIn("IWM", text)
         self.assertNotIn("short", text.lower())
@@ -475,12 +475,55 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(row["exit_close"], Decimal("30"))
         self.assertAlmostEqual(float(row["excess_pct"]), (30 / 7.02 - 1.05) * 100, places=3)
 
+    def test_squeeze_on_less_than_three_times_the_dollar_volume_counts(self):
+        # $20M a day, then +85 % on $50M: 2.5x, more shares traded than before
+        self.before = series(hw.subtract_trading_days(ENTRY, 10),
+                             hw.subtract_trading_days(ENTRY, 1), 2, 10_000_000)
+        prices = series(ENTRY, EXIT, 2, 10_000_000)
+        set_from(prices, date(2026, 11, 16), 3.7, 50_000_000 / 3.7)
+        row = self.evaluate(prices)
+        self.assertEqual((row["outcome"], row["ret_pct"]), ("ok", Decimal("85.0")))
+
+    def test_squeeze_of_a_new_entrant_with_one_earlier_close_counts(self):
+        # $1M the day before, $50M on the warning day, then +93 % on $70M
+        day_before = hw.subtract_trading_days(ENTRY, 1)
+        self.before = series(day_before, day_before, 1, 1_000_000)
+        prices = series(ENTRY, EXIT, 1, 50_000_000)
+        set_from(prices, hw.add_trading_days(ENTRY, 1), 1.93, 70_000_000 / 1.93)
+        row = self.evaluate(prices)
+        self.assertEqual((row["outcome"], row["ret_pct"]), ("ok", Decimal("93.0")))
+
+    def test_missing_reverse_split_on_a_busy_day_is_not_counted(self):
+        # 1-for-10 missing in corporate_action, on 3.5x the usual dollar volume
+        prices = series(ENTRY, EXIT, 2, 100_000)
+        set_from(prices, date(2026, 11, 16), 20, 35_000)
+        row = self.evaluate(prices, today=self.late)
+        self.assertEqual((row["outcome"], row["excess_pct"]), ("missing_split", None))
+
+    def test_jump_with_unknown_volume_is_not_counted(self):
+        prices = series(ENTRY, EXIT, 2, 100_000)
+        set_from(prices, date(2026, 11, 16), 20)
+        prices[date(2026, 11, 16)] = (Decimal("20"), None)
+        row = self.evaluate(prices, today=self.late)
+        self.assertEqual(row["outcome"], "missing_split")
+
+    def test_possible_missing_split_waits_for_a_late_split(self):
+        # 1-for-10 on the exit day, and that night's splits call failed
+        prices = series(ENTRY, EXIT, 2, 100_000)
+        set_from(prices, EXIT, 20, 10_000)
+        last_wait_day = hw.add_trading_days(EXIT, hw.PRICE_GRACE_TRADING_DAYS)
+        self.assertIsNone(self.evaluate(prices))
+        self.assertIsNone(self.evaluate(prices, today=last_wait_day))
+        known = self.evaluate(prices, today=last_wait_day, splits=[(EXIT, 0.1)])
+        self.assertEqual((known["outcome"], known["ret_pct"]), ("ok", Decimal("0.0")))
+        self.assertEqual(self.evaluate(prices, today=self.late)["outcome"], "missing_split")
+
     def test_missing_reverse_split_is_not_counted(self):
         # x10 in a day while the dollar volume stays the same: a 1-for-10 split
         # that corporate_action does not have
         prices = series(ENTRY, EXIT, 0.2, 1_000_000)
         set_from(prices, date(2026, 11, 16), 2.0, 100_000)
-        row = self.evaluate(prices)
+        row = self.evaluate(prices, today=self.late)
         self.assertEqual(row["outcome"], "missing_split")
         self.assertIsNone(row["excess_pct"])
         self.assertIn("2026-11-13..2026-11-16: x10 without a known split", row["remark"])
@@ -506,7 +549,7 @@ class EvaluateTest(unittest.TestCase):
         # fell 28 % that day: x7.2, dollar volume about the same
         prices = series(ENTRY, EXIT, 1.0, 1_000_000)
         set_from(prices, date(2026, 11, 16), 7.2, 100_000)
-        row = self.evaluate(prices)
+        row = self.evaluate(prices, today=self.late)
         self.assertEqual((row["outcome"], row["excess_pct"]), ("missing_split", None))
         self.assertIn("x7.2 without a known split", row["remark"])
 
@@ -514,7 +557,7 @@ class EvaluateTest(unittest.TestCase):
         prices = series(ENTRY, EXIT, 2, 100_000)
         set_from(prices, date(2026, 11, 18), 40, 5_000)        # 1-for-20 during a halt
         del prices[date(2026, 11, 16)], prices[date(2026, 11, 17)]
-        row = self.evaluate(prices)
+        row = self.evaluate(prices, today=self.late)
         self.assertEqual((row["outcome"], row["excess_pct"]), ("missing_split", None))
         self.assertIn("2026-11-13..2026-11-18", row["remark"])
         known = self.evaluate(prices, splits=[(date(2026, 11, 17), 0.05)])
@@ -523,7 +566,7 @@ class EvaluateTest(unittest.TestCase):
     def test_delisted_stock_counts_with_its_last_close(self):
         prices = series(ENTRY, date(2026, 11, 20), 2)          # nothing after 20 November
         set_from(prices, date(2026, 11, 19), 1.2)
-        set_from(prices, date(2026, 11, 20), 0.5)              # -58 %: no usual split ratio
+        set_from(prices, date(2026, 11, 20), 0.5)
         self.assertIsNone(self.evaluate(prices))               # waits for a late price
         row = self.evaluate(prices, today=self.late)
         self.assertEqual(row["outcome"], "last_close")
@@ -882,7 +925,7 @@ class RunTest(unittest.TestCase):
         self.assertIn("Warnings finished (20 trading days after the warning): 2, counted: 2",
                       monthly[0])
         self.assertIn("Did worse than the S&amp;P 500: 1 of 2 (50 %)", monthly[0])
-        self.assertIn("Still waiting for prices: 1", monthly[0])
+        self.assertIn("Still waiting for late prices or splits: 1", monthly[0])
         self.assertNotIn("orrow", monthly[0])
         self.assertIn(("monthly", jan4), {(m["kind"], m["ref_date"]) for m in self.db.messages()})
         # the next run that day sends neither again
@@ -916,7 +959,7 @@ class RunTest(unittest.TestCase):
             self.add_run("borrow_1605", day, 15, 5)
         self.assertEqual(self.run_at(2027, 1, 4, 15, 15), 0)
         (january,) = self.monthly_texts()
-        self.assertIn("Still waiting for prices: 1", january)
+        self.assertIn("Still waiting for late prices or splits: 1", january)
         self.assertNotIn("Not counted", january)
 
         self.assertEqual(self.run_at(2027, 1, 7, 15, 15), 0)

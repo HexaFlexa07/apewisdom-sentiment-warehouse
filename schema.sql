@@ -326,11 +326,13 @@ CREATE TABLE IF NOT EXISTS `hype_warning` (
 --                   remark says whether the stock stopped trading or was
 --                   delisted, i.e. has no close after exit_date, or traded
 --                   again later); not counted: missing_split (an upward jump
---                   of x1.8 or more without a known split and without a jump
---                   in dollar volume: a reverse split missing in
---                   corporate_action; falls and jumps with a volume jump,
---                   e.g. a squeeze, are real moves), no_price (no close on the
---                   warning day, or none after it; remark says which),
+--                   of x1.8 or more without a known split, on a dollar volume
+--                   of at most the price ratio times the median of the up to
+--                   10 closes before it, or unknown: a reverse split missing
+--                   in corporate_action; falls, and jumps on more dollar
+--                   volume, e.g. a squeeze, are real moves), no_price (no
+--                   close on the warning day, or none after it; remark says
+--                   which),
 --                   no_benchmark (SPY close missing)
 --   exit_close:     the close used as exit (on exit_date, or on last_close_date)
 --   ret_pct / spy_ret_pct / excess_pct: return of the stock (to exit_close)

@@ -266,6 +266,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(set(self.stored()), {"GME", "BRK.B", "AIRE", "SPY", "IWM"})
         self.assertEqual(self.db.runs[-1]["status"], "ok")
+        self.assertNotIn("hype warning", self.db.runs[-1]["remark"])
 
     def test_any_error_of_the_open_check_lookup_never_stops_the_snapshot(self):
         for error in (mysql.connector.errors.OperationalError(msg="Lost connection", errno=2013),

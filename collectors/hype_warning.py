@@ -125,19 +125,19 @@ LOOK_BACK = ("Of 94 stocks below $50M market cap that newly entered the Reddit t
 
 BENCHMARK = "SPY"                  # the S&P 500, as in the look back
 HOLD_TRADING_DAYS = 20
-# Exit or benchmark price still missing this many trading days after the exit
-# day: the warning is checked with what is there (last close, or no result).
+# Exit or benchmark price, or the split behind an upward jump, still missing this
+# many trading days after the exit day: the warning is checked with what is
+# there (last close, or no result).
 PRICE_GRACE_TRADING_DAYS = 5
 # Falls always count as real moves. Only an upward move from one available
 # close to the next (split-corrected) of at least JUMP_FACTOR can be a reverse
 # split missing in corporate_action (reverse splits are common below $50M,
-# forward splits very rare). Dollar volume alone decides: a real squeeze
-# multiplies it, a missing split leaves it about the same (price x factor,
-# shares / factor). No jump in dollar volume (at most VOLUME_JUMP times the
-# median of the up to VOLUME_DAYS closes before it; unknown volume counts as
-# no jump) means a missing split.
+# forward splits very rare). Dollar volume alone decides, compared with the
+# jump itself: a missing split divides the shares traded by its factor, a real
+# squeeze does not reduce them. So the move is real when the day's dollar
+# volume exceeds the price ratio times the median of the up to VOLUME_DAYS
+# closes before it; otherwise (also with unknown volume) a split is missing.
 JUMP_FACTOR = 1.8
-VOLUME_JUMP = 3.0
 VOLUME_DAYS = 10
 # Closes before the warning day read for the volume comparison.
 VOLUME_LOOKBACK_TRADING_DAYS = 15
@@ -526,7 +526,7 @@ def monthly_message(month_first, evals, all_evals, waiting):
 
     evals: evaluations not reported yet whose exit day lies in the month or
     before it; all_evals: every evaluation so far; waiting: warnings of that
-    month still without prices.
+    month still waiting for late prices or splits.
     """
     if not evals:
         return None
@@ -549,7 +549,7 @@ def monthly_message(month_first, evals, all_evals, waiting):
     if earlier:
         lines.append(f"Included from earlier months (not reported before): {earlier}")
     if waiting:
-        lines.append(f"Still waiting for prices: {waiting}")
+        lines.append(f"Still waiting for late prices or splits: {waiting}")
     if s["n"] < MIN_SAMPLE:
         lines.append(f"Too few to conclude anything (fewer than {MIN_SAMPLE} counted).")
     total = summarize(all_evals)
@@ -587,8 +587,8 @@ def missing_split(prices, splits, days):
         before = [v for v in (dollar_volume(prices, d) for d in sorted(prices) if d < cur)
                   if v is not None][-VOLUME_DAYS:]
         now = dollar_volume(prices, cur)
-        if before and now is not None and now > VOLUME_JUMP * statistics.median(before):
-            continue                    # volume jumped: a real move
+        if before and now is not None and now > ratio * statistics.median(before):
+            continue                    # more shares traded: a real move
         return prev, cur, ratio
     return None
 
@@ -630,9 +630,11 @@ def evaluate(warning, today, prices, spy, splits, evaluated_utc):
         return row("no_price", "no close after the warning day", entry=entry)
     jump = missing_split(prices, splits, held)
     if jump:
+        if not overdue:
+            return None
         prev, cur, ratio = jump
         return row("missing_split", f"{prev}..{cur}: x{ratio:.3g} without a known split "
-                   "and without a volume jump", entry=entry)
+                   "and without a matching jump in dollar volume", entry=entry)
     exit_ = prices[last_close_day][0]
     factor = split_factor(splits, entry_day, last_close_day)
     ret = float(exit_) * factor / float(entry) - 1

@@ -272,8 +272,9 @@ def load_tickers(day, slot):
 def load_watched(day):
     """(tickers of open hype warning checks, note or None). Their IBKR rows are
     kept for later analysis only, so this lookup never stops, delays or
-    shortens the snapshot: one attempt on its own connection, and any error
-    (also a missing hype warning table) only gives no extra tickers and a note."""
+    shortens the snapshot: one attempt on its own connection. A missing hype
+    warning table (schema not imported yet) silently means no extra tickers;
+    any other error also means none, and is logged and noted."""
     db = None
     try:
         db = connect_db()
