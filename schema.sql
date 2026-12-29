@@ -96,9 +96,9 @@ CREATE TABLE IF NOT EXISTS `borrow_snapshot` (
 -- per US trading day and ticker collected that day in apewisdom_daily, plus
 -- SPY and IWM, the tickers of the top 100 from 5 trading days before to 20
 -- trading days after each day they were in it, and the tickers of hype
--- warnings still being checked (hype_warning_eval). Written by market_data.py (source 'massive') and
--- backfill_prices.py (source 'massive_backfill', reconstructed = 1). Ticker is
--- in the ApeWisdom spelling (BRK.B).
+-- warnings still being checked (hype_warning_eval). Written by market_data.py
+-- (source 'massive') and backfill_prices.py (source 'massive_backfill',
+-- reconstructed = 1). Ticker is in the ApeWisdom spelling (BRK.B).
 CREATE TABLE IF NOT EXISTS `price_daily` (
   `Date` date NOT NULL,
   `Ticker` varchar(10) NOT NULL,

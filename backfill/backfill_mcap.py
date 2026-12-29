@@ -32,7 +32,7 @@ The result is COMPUTED, not observed, and goes only into mcap_reconstructed
      when the script runs.
 
 Idempotent: existing (Date, Ticker, method) rows are skipped, so running it
-again later only adds new days.
+again later only adds the days and tickers new in price_daily.
 
     python3 -m backfill.backfill_mcap
     python3 -m backfill.backfill_mcap --from 2025-11-11 --to 2026-12-21

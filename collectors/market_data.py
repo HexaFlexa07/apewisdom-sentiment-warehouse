@@ -11,10 +11,11 @@ prices  Massive Grouped Daily (adjusted=false, include_otc=true) of the US
         top 100 on one of the 20 trading days before (top_tickers) and the
         tickers of hype warnings still being checked (hype_warning.py), into
         price_daily (source 'massive'). Share classes are matched across
-        spellings (BRK.B, BRK-B) and stored in the ApeWisdom spelling. Splits and dividends of the last
-        CA_LOOKBACK_DAYS days (so late announcements are caught) for every
-        ticker ever collected go into corporate_action. An empty Grouped Daily
-        (weekend, holiday) is status 'skipped', not an error.
+        spellings (BRK.B, BRK-B) and stored in the ApeWisdom spelling. Splits
+        and dividends of the last CA_LOOKBACK_DAYS days (so late announcements
+        are caught) for every ticker ever collected go into corporate_action.
+        An empty Grouped Daily (weekend, holiday) is status 'skipped', not an
+        error.
 edgar   SEC EDGAR daily index of the previous days: for every collected
         ticker's CIK that filed a 10-Q/10-K/20-F/40-F (or an amendment), the
         share counts from companyfacts go into edgar_shares with their filing
