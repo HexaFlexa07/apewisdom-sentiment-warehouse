@@ -13,7 +13,8 @@ also when they left the Reddit list), in borrow_snapshot for the given slot:
 
 With no tickers stored for today yet, the run waits up to 30 minutes while
 the day's collector run may still be retrying; if the collection failed, only
-the benchmarks are stored (run status 'skipped').
+the benchmarks and the tickers of open hype warning checks are stored (run
+status 'skipped').
 
 A ticker that is not in the file is stored explicitly with in_file = 0: at
 IBKR it is not borrowable or not listed. Rows are written with a plain
@@ -354,7 +355,7 @@ def collect(day, slot, run, sleep):
     status = "ok"
     if not collected:
         # The day's mention collection has not succeeded (yet); it reports that
-        # itself. Store the benchmarks so the slot is not empty.
+        # itself. Store the benchmarks and open checks so the slot is not empty.
         status = "skipped"
         notes.append(f"no ApeWisdom tickers for {day}, benchmarks and open checks only")
     if watched:
