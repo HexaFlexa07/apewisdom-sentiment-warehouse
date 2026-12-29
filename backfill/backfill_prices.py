@@ -17,12 +17,13 @@ Massive's free plan reaches back 2 years: data from November 2025 drops out
 around November 2027, so run this before then. At 5 calls per minute (the
 pacing shared with the nightly jobs) ~280 trading days take about an hour.
 
-Idempotent and resumable: a day on which every wanted ticker already has a
+Idempotent: a day on which every wanted ticker already has a
 'massive_backfill' row is skipped without a call; on any other day the missing
-tickers are added and stored rows are never written again. Interrupt it
-(Ctrl-C) and start it again at any time. A rerun fills the gaps of days stored
-by an earlier, narrower run; a day whose remaining gap is a ticker Massive has
-no price for is asked again on every rerun.
+tickers are added and stored rows are never written again. A rerun fills the
+gaps of days stored by an earlier, narrower run. A day whose remaining gap is a
+ticker Massive has no price for is asked again on every rerun, and nearly every
+day has one: to continue an interrupted run (Ctrl-C) without asking the earlier
+days again, start it with --from and the last day it printed.
 
     python3 -m backfill.backfill_prices
     python3 -m backfill.backfill_prices --from 2025-11-11 --to 2026-12-21
@@ -172,8 +173,8 @@ def main(argv=None, sleep=time.sleep):
     except (Exception, KeyboardInterrupt) as exc:
         traceback.print_exc()
         interrupted = isinstance(exc, KeyboardInterrupt)
-        log("Backfill interrupted; run it again to resume." if interrupted
-            else "Backfill failed; run it again to resume.")
+        log(f"Backfill {'interrupted' if interrupted else 'failed'}; to resume, run it again "
+            "with --from and the last day printed above (unchanged if none was printed).")
         if not interrupted:
             send_telegram_msg(f"Price backfill failed!\n"
                               f"Reason: {html.escape(short_reason(exc))}", sleep)

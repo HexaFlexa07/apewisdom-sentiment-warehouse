@@ -198,6 +198,7 @@ class BackfillPricesTest(unittest.TestCase):
         stored = dict(self.db.tables["price_daily"])
         self.assertEqual({k[0] for k in stored}, {D(2025, 11, 11), D(2025, 11, 12)})
         self.post.assert_not_called()          # interrupted by hand: no alarm
+        self.assertIn("to resume, run it again with --from", self.output.getvalue())
         self.http.calls.clear()
         self.http.route("/v2/aggs/grouped", self.grouped)
         self.assertEqual(self.run_main("--from", "2025-11-11", "--to", "2025-11-17"), 0)
@@ -205,6 +206,18 @@ class BackfillPricesTest(unittest.TestCase):
         self.assertEqual(self.grouped_days(), ["2025-11-13", "2025-11-14", "2025-11-17"])
         for key, row in stored.items():
             self.assertEqual(self.db.tables["price_daily"][key], row)
+
+    def test_resuming_from_the_last_printed_day_asks_no_earlier_day_again(self):
+        self.db.collected[D(2025, 11, 11)].append("NOPRICE")     # leaves a gap on every day
+        self.http.route("/v2/aggs/grouped", lambda u, p: (_ for _ in ()).throw(KeyboardInterrupt)
+                        if u.endswith("2025-11-14") else self.grouped(u, p))
+        self.assertEqual(self.run_main("--from", "2025-11-11", "--to", "2025-11-17"), 1)
+        self.http.calls.clear()
+        self.http.route("/v2/aggs/grouped", self.grouped)
+        self.assertEqual(self.run_main("--from", "2025-11-13", "--to", "2025-11-17"), 0)
+        self.assertEqual(self.grouped_days(), ["2025-11-13", "2025-11-14", "2025-11-17"])
+        self.assertEqual({r[0] for r in self.db.rows("price_daily")},
+                         {D(2025, 11, 11), D(2025, 11, 12), D(2025, 11, 14), D(2025, 11, 17)})
 
     def test_top_100_tickers_from_5_trading_days_before_to_20_after(self):
         # GME is in the top 100 only on Wed 2025-12-10; RANKLOW only at rank 101.

@@ -205,7 +205,8 @@ def collect_prices(day, reconstructed, client, sleep):
         notes.append(f"{len(earlier_top)} tickers of the recent top 100 not collected today")
     if not collected:
         status = "skipped"
-        notes.append(f"no ApeWisdom tickers for {day}, benchmarks and open checks only")
+        notes.append(f"no ApeWisdom tickers for {day}, benchmarks, "
+                     "recent top 100 and open checks only")
     elif not prices:
         status = "partial"
         notes.append("no collected ticker found in Grouped Daily")

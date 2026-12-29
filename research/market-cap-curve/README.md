@@ -16,15 +16,15 @@ Period studied: signals from 2025-12-10 to 2026-11-24 (the last signal whose 20-
 
 ## Method
 
-1. **Signal.** A ticker counts as a new entry on a US trading day D if it is in the top 100 on D and was not part of the list in the 20 trading days before. Word-like tickers (for example `ALL`, `NOW`, most one- and two-letter symbols) and ETFs are left out, as in the project's daily hype warning. Foreign filers (20-F/40-F) are left out because their EDGAR share count is often not the traded line. The first 20 trading days of the history are skipped: without earlier days, every stock would look new.
+1. **Signal.** A ticker counts as a new entry on a US trading day D if it is in the top 100 on D and was not in the top 100 on any of the 20 trading days before D. Every day in the top 100 counts, also one on which the ticker's market cap was not known; the market cap is only needed on D itself. Word-like tickers (for example `ALL`, `NOW`, most one- and two-letter symbols) and ETFs are left out, as in the project's daily hype warning. Foreign filers (every company with a 20-F or 40-F filing in `edgar_shares`) are left out because their EDGAR share count is often not the traded line. The first 20 trading days of the history are skipped: without earlier days, every stock would look new.
 2. **Size.** Market cap = newest share count known before D × newest close of the 5 trading days before D, adjusted for splits. Values below $1M are treated as errors.
-3. **Outcome.** Buy at the close of D, sell at the close 20 trading days later. The stock's total return (splits removed, dividends included) minus the SPY total return over the same days, in percentage points.
+3. **Outcome.** Buy at the close of D, sell at the close 20 trading days later. The stock's total return (splits removed, dividends included) minus the SPY total return over the same days, in percentage points. A stock without a close on the exit day (halted, delisted or taken over) is sold at its last close inside the 20 days, while SPY still runs to the exit day. A signal without a close on D, or without any close after it, has no usable price and is only counted.
 4. **Curve.** A Gaussian kernel on log10(market cap) with a width of 0.2 decades gives a smoothed mean, a smoothed median and a smoothed share of stocks that did worse than SPY.
 5. **Uncertainty.** 95 % ranges from 2,000 bootstrap draws that resample signal dates and tickers independently (a two-way cluster bootstrap). Several signals on one day share the market's move, and some stocks return several times. This bootstrap is on the cautious side, so its ranges are wide.
 
 ## Results
 
-881 signals from 467 stocks on 229 days.
+875 signals from 466 stocks on 228 days. In this run every signal had a close on its exit day: in each size group, 0 signals use an earlier last close and 0 have no usable price (columns `last_close` and `no_price` in `results/groups.csv`).
 
 ![Return minus S&P 500 by market cap](figures/curve.png)
 
@@ -32,34 +32,37 @@ Period studied: signals from 2025-12-10 to 2026-11-24 (the last signal whose 20-
 
 | Market cap | Signals | Mean (pp) | Median (pp) | Did worse than SPY |
 |---|---|---|---|---|
-| < $10M | 49 | −27.1 | −36.9 | 84 % |
+| < $10M | 47 | −26.3 | −36.9 | 85 % |
 | $10M – 25M | 24 | −27.3 | −28.1 | 79 % |
 | $25M – 50M | 21 | −10.1 | −17.9 | 76 % |
 | $50M – 100M | 19 | −11.4 | −11.5 | 68 % |
 | $100M – 200M | 22 | +11.3 | +3.0 | 41 % |
 | $200M – 300M | 20 | −2.9 | −0.4 | 50 % |
-| $300M – 1B | 77 | −3.4 | −6.7 | 64 % |
-| $1B – 10B | 241 | +0.4 | −2.0 | 56 % |
-| > $10B | 408 | +1.6 | +1.3 | 46 % |
+| $300M – 1B | 76 | −3.5 | −6.8 | 64 % |
+| $1B – 10B | 240 | +0.3 | −2.2 | 56 % |
+| > $10B | 406 | +1.6 | +1.2 | 47 % |
 
-95 % ranges for every row are in `results/groups.csv`. The smoothed curve is in `results/curve.csv`, and the results for every cut-off from $25M to $300M are in `results/limits.csv`.
+95 % ranges and the number of different stocks and signal days for every row are in `results/groups.csv`. The smoothed curve is in `results/curve.csv`, and the results for every cut-off from $25M to $300M are in `results/limits.csv`. The checks quoted below are in `results/robustness.csv`.
 
 What the numbers say. They describe an association in past data: they do not show that Reddit attention causes these moves.
 
-- **Below about $50M, most new entries did clearly worse than the S&P 500.** Of 94 signals below $50M, 81 % did worse, with a median of 30 points worse over 20 trading days. The 95 % range of the smoothed mean stays below zero up to about $25M, and the range of the median up to about $32M.
-- **From about $100M up there is no pattern.** The mean and the median sit near zero. The share that did worse moves around 50 %.
-- **Between $50M and $100M the data cannot decide.** 19 signals, 68 % did worse, but the range runs from 29 % to 100 %. This group cannot be told apart from either the smaller or the larger stocks.
-- **The pattern holds in both halves of the period** (below $50M: 80 % and 82 % did worse) and with IWM (small caps) instead of SPY as the benchmark. It also holds without the 10 best and 10 worst signals, and with kernel widths of 0.12 or 0.35 decades.
-- **Part of it is simply size.** Stocks never seen in the Reddit top 100, matched on price, trading volume, recent run-up and volatility, also fell behind SPY below $50M: by about 9 points on average, against 21 points for the Reddit stocks under the same data filter. The extra gap of about 12 points (median 17) that goes with Reddit attention is not clear of zero under the cautious bootstrap.
-
-The checks in the last two points (halves, IWM, trimming, kernel widths, matched stocks) come from the analysis this write-up is based on; the script reproduces the table, the curves and the cut-offs.
+- **Below about $50M, most new entries did clearly worse than the S&P 500.** Of 92 signals below $50M, 82 % did worse, with a median of 30 points worse over 20 trading days. The 95 % range of the smoothed mean stays below zero up to about $25M, and the range of the median up to about $35M.
+- **From about $100M up there is no pattern.** Over all 764 signals from $100M up, the mean (+0.8) and the median (−0.6) sit near zero, and 51 % did worse.
+- **Between $50M and $100M the data cannot decide.** 19 signals, 68 % did worse, but the range runs from 28 % to 100 %. This group cannot be told apart from either the smaller or the larger stocks.
+- **The pattern below $50M holds in every check.**
+  - Halves of the period: 80 % did worse up to 2026-06-02 (56 signals) and 83 % after it (36 signals), with medians of −28.8 and −31.7 points. The 95 % range of the mean reaches just above zero in each half alone.
+  - IWM (small caps) instead of SPY as the benchmark: 82 % did worse, median −31.4 points.
+  - Without the 10 best and the 10 worst of all signals: 83 % did worse, median −26.6 points.
+  - Kernel widths of 0.12 and 0.35 instead of 0.2 decades: at the median market cap of these signals (about $10M) the smoothed median is −27.7 and −29.8 points, and the ranges of the mean and the median stay below zero.
+  - From $100M up, the mean and the median stay within 4 points of zero in all of these checks, and every range includes zero. Between $50M and $100M every range includes zero as well.
 
 ## Limitations
 
-- **Small sample at the small end.** There are only 113 signals below $100M, and many of them are the same stocks returning. One year of data cannot separate cut-offs such as $25M, $50M and $100M.
+- **Small sample at the small end.** There are only 111 signals below $100M, from 80 stocks: some are the same stocks returning. One year of data cannot separate cut-offs such as $25M, $50M and $100M.
 - **Survivors only.** The SEC ticker list used to find share counts is from December 2026, so companies that disappeared before then are missing. This likely makes the small end look better, not worse.
-- **Missing large companies.** About 60 tickers have no EDGAR share count in the database (for example META, MSTR, RDDT). This does not touch the small end.
-- **Not a trading result.** No costs are included. Whether a stock could be borrowed for a short sale before 2026-12-22, when the project's daily borrow snapshot begins, is not known: an earlier round assumed it from price, market cap and trading volume. Shorting the signals against the index, tested in that round, lost money for the stocks assumed to be borrowable.
+- **Companies without a share count.** About 60 more tickers have no EDGAR share count in the database (for example META, MSTR, RDDT) and can give no signal. Most of them are mid-sized or large, but a few small companies are among them.
+- **Partly just size (not recomputed here).** In a comparison done once for an earlier version of this study, with data that is not in this repository and that the script does not recompute, stocks never seen in the Reddit top 100 but similar in price, trading volume, recent run-up and volatility also fell behind SPY below $50M, by about 9 points on average against 21 for the Reddit stocks, and the extra gap of about 12 points (median 17) was not clear of zero.
+- **Not a trading result.** Costs and borrowing are not included.
 - **One market period.** December 2025 to November 2026 only.
 
 ## Reproduce
@@ -73,9 +76,7 @@ Needs Python 3.11 or later with the project's `requirements.txt` plus this folde
 pip install -r requirements.txt -r research/market-cap-curve/requirements.txt
 python3 research/market-cap-curve/build_capcurve.py                     # MariaDB/MySQL configured in .env
 python3 research/market-cap-curve/build_capcurve.py --sqlite copy.db    # a SQLite copy with the same tables
-python3 research/market-cap-curve/build_capcurve.py --lang de           # German chart labels
-python3 research/market-cap-curve/build_capcurve.py --max-mcap 300e6 --keep-warmup   # check: the old < $300M rule
 python3 -m unittest discover -s research/market-cap-curve               # offline tests with made-up data
 ```
 
-The script only reads: it opens a SQLite copy read-only and sets the MariaDB/MySQL session to read only, and it fetches nothing from the internet. It prints how many 20-day windows lack the entry or the exit close, and how many top-100 days lack a close in the 5 trading days before. When either is more than 5 %, it says so, names the fix and stops without writing anything (`--allow-gaps` computes the results anyway, without those signals). Otherwise it writes `results/*.csv` and `figures/*.png` next to itself in about 20 seconds. Only these aggregated results and charts belong in the repository: no prices, no per-signal tables.
+The script only reads: it opens a SQLite copy read-only and sets the MariaDB/MySQL session to read only, and it fetches nothing from the internet. It prints how many 20-day windows end at an earlier last close or have no usable price, and how many top-100 days lack a close in the 5 trading days before. When more than 5 % of the windows have no usable price, or more than 5 % of the top-100 days lack that earlier close, it says so, names the fix and stops without writing anything. Otherwise it writes `results/*.csv` and `figures/*.png` next to itself within a minute. Every number under Results comes from these files. Only these aggregated results and charts belong in the repository: no prices, no per-signal tables.

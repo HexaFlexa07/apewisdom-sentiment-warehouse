@@ -45,7 +45,7 @@ All commands run from the project root (see [setup.md](setup.md#commands-of-ever
 - `tests/test_cockpit_db.py`, `tests/test_cockpit_jobs.py`, `tests/test_cockpit_status.py`, `tests/test_cockpit_app.py`: Unit tests for the Pi-Cockpit's read-only query building and account check, the job allowlist and the refusal to start a running job, the status logic and the same-origin check for job starts.
 - `tests/test_backup.py`: Unit tests for the backup's rotation, verification and failure handling (database and network are mocked).
 
-`research/`: the studies built on the collected data (see [research/README.md](../research/README.md)), each in its own folder with its write-up, one script that recomputes it read-only from the database, its offline tests, extra requirements, aggregated results and charts.
+`research/`: the studies built on the collected data (see [research/README.md](../research/README.md)), each in its own folder with its write-up, one script that recomputes its result files and charts read-only from the database, its offline tests, extra requirements, aggregated results and charts.
 - `research/market-cap-curve/`: how new Reddit top-100 stocks did over the next 20 trading days compared with the S&P 500, by market cap. It needs the [price coverage of the top 100](collectors.md#price-coverage-of-the-top-100).
 
 `docs/`: these guides, and the screenshots in `docs/images/`.
