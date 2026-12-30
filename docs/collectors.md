@@ -32,13 +32,16 @@ Prices, corporate actions and share counts for the collected tickers come from M
 
 ### Nightly prices: market_data.py (02:30)
 The trading day is taken from New York time: at 02:30 Berlin it is 20:30 (in the weeks of the daylight-saving offset 21:30) in New York, after Massive's day data is out (20:15 New York time), so the run gets the US day just ended; a run before 20:15 New York time gets the day before.
-1. `prices`: Massive Grouped Daily of that day (all US tickers in one call, unadjusted with `adjusted=false`, OTC included) is filtered to the tickers stored in `apewisdom_daily` for the same day (the 16:00 Berlin collection is 10:00 in New York that trading day) plus SPY and IWM and the tickers of [hype warnings](#the-check-after-20-trading-days-and-the-monthly-message) whose check is still open, and stored in `price_daily`. Share classes are matched across spellings (`BRK.B`, `BRK-B`) and stored in the ApeWisdom spelling. Splits and dividends of the last 7 days (late announcements are caught; stored ones are skipped) for every ticker ever collected go into `corporate_action`. An empty Grouped Daily (weekend, holiday) is logged as `skipped`, not as an error; on a weekday it is asked again after 5 and 10 minutes first. A day that is stored already is not fetched again.
+1. `prices`: Massive Grouped Daily of that day (all US tickers in one call, unadjusted with `adjusted=false`, OTC included) is filtered to the tickers stored in `apewisdom_daily` for the same day (the 16:00 Berlin collection is 10:00 in New York that trading day) plus SPY and IWM, the tickers of the top 100 of the 20 trading days before (see [Price coverage of the top 100](#price-coverage-of-the-top-100)) and the tickers of [hype warnings](#the-check-after-20-trading-days-and-the-monthly-message) whose check is still open, and stored in `price_daily`. Share classes are matched across spellings (`BRK.B`, `BRK-B`) and stored in the ApeWisdom spelling. Splits and dividends of the last 7 days (late announcements are caught; stored ones are skipped) for every ticker ever collected go into `corporate_action`. An empty Grouped Daily (weekend, holiday) is logged as `skipped`, not as an error; on a weekday it is asked again after 5 and 10 minutes first. A day that is stored already is not fetched again.
 2. `edgar`: SEC's daily filing index of the previous days is read; for every collected ticker whose company (CIK, from SEC's ticker list in `ticker_cik`) filed a 10-Q, 10-K, 20-F or 40-F (or an amendment), the share counts of its XBRL companyfacts go into `edgar_shares` with their filing date. The job writes one `collector_run` row per EDGAR index day it handles (these rows mark the day as done) and none when no index day is due; a weekday whose index is not published yet is tried again on the next run (up to 3 days, then it counts as a holiday). Missed days of the last week are caught up.
 
 Telegram messages are sent only for a failed or partial job; the exit status is non-zero when a job failed. A missed day can be fetched by hand later, from the project root (its rows are then marked `reconstructed` = 1):
 ```bash
 python3 -m collectors.market_data --date 2026-12-18
 ```
+
+#### Price coverage of the top 100
+A ticker that was in the Reddit top 100 (`Rank` <= 100 in `apewisdom_daily`) gets its day price from 5 trading days before to 20 trading days after that day, also on days it is no longer collected. This keeps the 20-day outcome of every top-100 entry, and the close before it that its market cap needs, in `price_daily`, so the results and charts of studies such as [research/market-cap-curve](../research/market-cap-curve/README.md) can be recomputed from the project's own tables. The nightly job and the [price backfill](backfills.md#prices-and-market-cap) apply the same rule (`TOP_RANK`, `TOP_DAYS_BEFORE`, `TOP_DAYS_AFTER` in `collectors/market_sources.py`, `top_tickers` in `collectors/market_data.py`) to the same Grouped Daily download, so it costs no extra API call. The nightly job cannot know the next days' list, so the 5 days before a top-100 day come from the backfill; the tickers of open hype warning checks are added as before, independently of this rule.
 
 ### Share Count Rotation
 "collectors/shares.py" (02:40) stores Massive's Ticker Overview (shares outstanding, the vendor's market cap, listing date, type) in `shares_snapshot`. Massive answers one ticker per call at 5 calls per minute, so the tickers of the newest collection day are asked in a rotation. A ticker is asked **daily** when any of these holds (thresholds are constants at the top of `collectors/shares.py`):
@@ -67,7 +70,7 @@ python3 -m backfill.backfill_finra --from 2026-12-18 --to 2026-12-18
 ```
 
 ## Hype Warning
-"collectors/hype_warning.py" sends a short Telegram warning about Reddit-hyped stocks below $50M market cap, through the same bot that sends the backups. A look back over the collected data found that of 94 stocks below $50M market cap that newly entered the Reddit top 100 from December 2025 to November 2026, 81 % did worse than the S&P 500 over the next 20 trading days (median: 30 percentage points worse); from $50M up the effect was not proven, so larger stocks are not listed. The message is a warning before buying, not a trading tip and not a forecast for a single stock: single stocks can still rise sharply, and most of these stocks cannot be borrowed for a short sale.
+"collectors/hype_warning.py" sends a short Telegram warning about Reddit-hyped stocks below $50M market cap, through the same bot that sends the backups. A look back over the collected data ([research/market-cap-curve](../research/market-cap-curve/README.md)) found that of 92 new entries (signals) below $50M market cap into the Reddit top 100 from December 2025 to November 2026, 82 % did worse than the S&P 500 over the next 20 trading days (median: 30 percentage points worse); from $50M up the effect was not proven, so larger stocks are not listed. The message is a warning before buying, not a trading tip and not a forecast for a single stock: single stocks can still rise sharply, and most of these stocks cannot be borrowed for a short sale.
 
 Example of the daily message:
 ```text
@@ -79,7 +82,7 @@ These stocks from the Reddit top 100 with a market cap below $50M are statistica
 MIDC Mid & Co ($40M) · not borrowable
 
 Shortable at IBKR now: RSPL (0.8 % p.a.), TINY (12.8 % p.a.)
-Of 94 stocks below $50M market cap that newly entered the Reddit top 100 from Dec 2025 to Nov 2026, 81 % did worse than the S&P 500 over the next 20 trading days (median: 30 points worse). A look back, not a forecast for a single stock.
+Of 92 new entries (signals) below $50M market cap into the Reddit top 100 from Dec 2025 to Nov 2026, 82 % did worse than the S&P 500 over the next 20 trading days (median: 30 points worse). A look back, not a forecast for a single stock.
 🆕 = new (in no warning of the last 20 trading days). Single stocks can still rise sharply. A warning before buying, not a recommendation to trade.
 ```
 

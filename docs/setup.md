@@ -65,7 +65,7 @@ Every script is started as a Python module (`python3 -m <folder>.<script>`) **fr
 | `prices`, `edgar` | `venv/bin/python3 -m collectors.market_data [--date YYYY-MM-DD]` | cron 02:30 |
 | `shares` | `venv/bin/python3 -m collectors.shares` | cron 02:40 |
 | (backup, no run log) | `/usr/bin/python3 -m backup [--dry-run] [--backup-dir DIR]` | cron 03:00 |
-| `backfill_prices` | `venv/bin/python3 -m backfill.backfill_prices [--from YYYY-MM-DD] [--to YYYY-MM-DD]` | once, by hand |
+| `backfill_prices` | `venv/bin/python3 -m backfill.backfill_prices [--from YYYY-MM-DD] [--to YYYY-MM-DD]` | by hand: once, and again [for the top-100 price coverage](backfills.md#rerun-once-for-the-top-100-price-coverage) |
 | `backfill_mcap` | `venv/bin/python3 -m backfill.backfill_mcap [--from YYYY-MM-DD] [--to YYYY-MM-DD]` | once, by hand |
 | `backfill_finra` | `venv/bin/python3 -m backfill.backfill_finra [--from YYYY-MM-DD] [--to YYYY-MM-DD]` | once, by hand |
 | FastAPI backend | `./start_api.sh` (or `venv/bin/python3 -m uvicorn api:app --host 0.0.0.0 --port 8000`) | always on |
@@ -123,3 +123,4 @@ Running the tests from the project root (no database or network needed):
 source venv/bin/activate
 python3 -m unittest
 ```
+The tests of a study in `research/` need its extra packages and run separately, see [research/market-cap-curve](../research/market-cap-curve/README.md#reproduce).
